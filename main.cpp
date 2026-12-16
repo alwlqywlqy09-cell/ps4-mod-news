@@ -1,302 +1,136 @@
 #include <SDL2/SDL.h>
-#include <stdint.h>
-#include <stdbool.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
 
-struct Point {
-    int x;
-    int y;
+static const int W=1920,H=1080;
+static SDL_Color BG={8,12,24,255}, PANEL={17,25,43,255}, PANEL2={23,34,57,255};
+static SDL_Color CYAN={48,214,235,255}, WHITE={235,243,255,255}, MUTED={130,151,178,255}, GREEN={80,220,160,255}, ORANGE={255,181,85,255};
+static int page=0, selected=0, theme=0;
+static bool running=true, showHelp=true;
+static SDL_Window* win=nullptr; static SDL_Renderer* ren=nullptr;
+
+static const unsigned char font[36][7]={
+{14,17,19,21,25,17,14},{4,12,4,4,4,4,14},{14,17,1,2,4,8,31},{30,1,1,14,1,1,30},
+{2,6,10,18,31,2,2},{31,16,16,30,1,1,30},{6,8,16,30,17,17,14},{31,1,2,4,8,8,8},
+{14,17,17,14,17,17,14},{14,17,17,15,1,2,12},
+{14,17,17,31,17,17,17},{30,17,17,30,17,17,30},{14,17,16,16,16,17,14},{30,17,17,17,17,17,30},
+{31,16,16,30,16,16,31},{31,16,16,30,16,16,16},{14,17,16,23,17,17,15},{17,17,17,31,17,17,17},
+{14,4,4,4,4,4,14},{7,2,2,2,2,18,12},{17,18,20,24,20,18,17},{16,16,16,16,16,16,31},
+{17,27,21,21,17,17,17},{17,25,21,19,17,17,17},{14,17,17,17,17,17,14},{30,17,17,30,16,16,16},
+{14,17,17,17,21,18,13},{30,17,17,30,20,18,17},{15,16,16,14,1,1,30},{31,4,4,4,4,4,4},
+{17,17,17,17,17,17,14},{17,17,17,17,17,10,4},{17,17,17,21,21,21,10},{17,17,10,4,10,17,17},{17,17,10,4,4,4,4},{31,1,2,4,8,16,31}
 };
-
-enum Direction { DIR_UP, DIR_DOWN, DIR_LEFT, DIR_RIGHT };
-
-static const int CELL_SIZE = 40;
-static const int GRID_W = 40;
-static const int GRID_H = 22;
-static const int MAX_SNAKE = GRID_W * GRID_H;
-static const int OFFSET_X = (1920 - GRID_W * CELL_SIZE) / 2;
-static const int OFFSET_Y = 140;
-
-static const uint8_t DIGITS[10][5] = {
-    {0b111, 0b101, 0b101, 0b101, 0b111}, // 0
-    {0b010, 0b110, 0b010, 0b010, 0b111}, // 1
-    {0b111, 0b001, 0b111, 0b100, 0b111}, // 2
-    {0b111, 0b001, 0b111, 0b001, 0b111}, // 3
-    {0b101, 0b101, 0b111, 0b001, 0b001}, // 4
-    {0b111, 0b100, 0b111, 0b001, 0b111}, // 5
-    {0b111, 0b100, 0b111, 0b101, 0b111}, // 6
-    {0b111, 0b001, 0b001, 0b010, 0b010}, // 7
-    {0b111, 0b101, 0b111, 0b101, 0b111}, // 8
-    {0b111, 0b101, 0b111, 0b001, 0b111}  // 9
-};
-
-static uint32_t rngState = 2463534242u;
-
-static uint32_t nextRand() {
-    uint32_t x = rngState;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    rngState = x;
-    return x;
+static int glyph(char c){ if(c>='0'&&c<='9') return c-'0'; if(c>='A'&&c<='Z')return 10+c-'A'; if(c>='a'&&c<='z')return 10+c-'a'; return -1; }
+static void color(SDL_Color c){SDL_SetRenderDrawColor(ren,c.r,c.g,c.b,c.a);}
+static void rect(int x,int y,int w,int h,SDL_Color c,int radius=0){(void)radius;color(c);SDL_Rect r{x,y,w,h};SDL_RenderFillRect(ren,&r);}
+static void outline(int x,int y,int w,int h,SDL_Color c){color(c);SDL_Rect r{x,y,w,h};SDL_RenderDrawRect(ren,&r);}
+static void text(const std::string&s,int x,int y,int scale,SDL_Color c){
+ color(c); int ox=x;
+ for(char ch:s){ if(ch==' '){x+=4*scale;continue;} int g=glyph(ch); if(g>=0){for(int row=0;row<7;row++)for(int col=0;col<5;col++)if(font[g][row]&(1<<(4-col))){SDL_Rect p{x+col*scale,y+row*scale,scale,scale};SDL_RenderFillRect(ren,&p);}} x+=6*scale; }
+ (void)ox;
 }
-
-static void drawDigit(SDL_Renderer* r, int d, int x, int y, int scale) {
-    if (d < 0 || d > 9) return;
-    for (int row = 0; row < 5; ++row) {
-        for (int col = 0; col < 3; ++col) {
-            if (DIGITS[d][row] & (1 << (2 - col))) {
-                SDL_Rect px = { x + col * scale, y + row * scale, scale - 1, scale - 1 };
-                SDL_RenderFillRect(r, &px);
-            }
-        }
-    }
+static void panel(int x,int y,int w,int h){rect(x,y,w,h,PANEL);outline(x,y,w,h,{39,57,83,255});}
+static void header(const char*subtitle){
+ rect(0,0,W,H,BG);
+ rect(0,0,W,8,CYAN);
+ text("NEXORA",72,48,7,WHITE);
+ text("GAME STUDIO",350,62,3,CYAN);
+ text(subtitle,72,132,3,MUTED);
+ rect(72,174,1776,2,{39,57,83,255});
+ rect(72,1000,1776,2,{39,57,83,255});
+ text("NEXORA HOMEbrew  /  PS4",72,1020,2,MUTED);
+ text("X SELECT     O BACK     OPTIONS EXIT",1320,1020,2,MUTED);
 }
-
-static void drawNumber(SDL_Renderer* r, int num, int x, int y, int scale) {
-    if (num == 0) {
-        drawDigit(r, 0, x, y, scale);
-        return;
-    }
-    int digits[10];
-    int count = 0;
-    while (num > 0 && count < 10) {
-        digits[count++] = num % 10;
-        num /= 10;
-    }
-    for (int i = count - 1; i >= 0; --i) {
-        drawDigit(r, digits[i], x + (count - 1 - i) * (scale * 4), y, scale);
-    }
+static void card(int x,int y,int w,int h,const char*tag,const char*title,const char*desc,bool active){
+ panel(x,y,w,h); if(active)rect(x,y,7,h,CYAN);
+ text(tag,x+28,y+25,2,CYAN); text(title,x+28,y+68,4,WHITE); text(desc,x+28,y+120,2,MUTED);
 }
-
-static Point spawnFood(const Point* snake, int snakeLen) {
-    for (int tries = 0; tries < 2000; ++tries) {
-        Point p = { (int)(nextRand() % GRID_W), (int)(nextRand() % GRID_H) };
-        bool onSnake = false;
-        for (int i = 0; i < snakeLen; ++i) {
-            if (snake[i].x == p.x && snake[i].y == p.y) {
-                onSnake = true;
-                break;
-            }
-        }
-        if (!onSnake) return p;
-    }
-    return { 0, 0 };
+static void dashboard(){
+ header("YOUR CONSOLE COMPANION");
+ text("WELCOME BACK",78,220,3,MUTED);
+ text("YOUR GAMES. YOUR SPACE.",78,270,6,WHITE);
+ text("A clean home for your PS4 library and tools.",80,330,2,MUTED);
+ card(78,420,535,210,"01 / LIBRARY","GAME LIBRARY","Browse and organize your collection",selected==0);
+ card(640,420,535,210,"02 / FAVORITES","FAVORITES","Keep your preferred titles close",selected==1);
+ card(1202,420,640,210,"03 / SYSTEM","SYSTEM INFO","View app and runtime information",selected==2);
+ panel(78,680,1764,220);
+ text("QUICK STATUS",110,710,3,CYAN);
+ text("APPLICATION",110,770,2,MUTED); text("NEXORA GAME STUDIO",110,810,3,WHITE);
+ text("MODE",690,770,2,MUTED); text("OFFLINE FIRST",690,810,3,GREEN);
+ text("CONTROLLER",1180,770,2,MUTED); text("DUALSHOCK 4 / SDL INPUT",1180,810,3,WHITE);
 }
-
-static void resetGame(Point* snake, int* snakeLen, Direction* dir, Direction* nextDir,
-                      Point* food, int* score, bool* gameOver) {
-    snake[0] = { 10, 11 };
-    snake[1] = { 9, 11 };
-    snake[2] = { 8, 11 };
-    *snakeLen = 3;
-    *dir = DIR_RIGHT;
-    *nextDir = DIR_RIGHT;
-    *food = spawnFood(snake, *snakeLen);
-    *score = 0;
-    *gameOver = false;
+static const char*games[]={"GAME LIBRARY DEMO","ADD YOUR OWN TITLES","LOCAL COLLECTION","FAVORITE GAMES"};
+static void library(){
+ header("LIBRARY  /  LOCAL CATALOG");
+ text("YOUR COLLECTION",80,220,4,WHITE);
+ text("This starter build does not scan protected PS4 system databases.",80,270,2,MUTED);
+ for(int i=0;i<4;i++){int y=340+i*135;panel(80,y,1760,105);rect(100,y+18,70,70,i==selected?CYAN:PANEL2);text(i==selected?">":" ",125,y+43,3,BG);text(games[i],210,y+28,3,i==selected?CYAN:WHITE);text(i==0?"Sample entry / no game files changed":"Catalog feature placeholder",210,y+68,2,MUTED);}
 }
-
-int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
-
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) < 0) {
-        return -1;
-    }
-
-    rngState ^= SDL_GetTicks() + 1337u;
-
-    SDL_Window* window = SDL_CreateWindow(
-        "PS4 Neon Snake",
-        SDL_WINDOWPOS_CENTERED,
-        SDL_WINDOWPOS_CENTERED,
-        1920,
-        1080,
-        SDL_WINDOW_SHOWN
-    );
-    if (!window) {
-        SDL_Quit();
-        return -1;
-    }
-
-    SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
-    if (!renderer) {
-        renderer = SDL_CreateRenderer(window, -1, 0);
-    }
-    if (!renderer) {
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return -1;
-    }
-
-    SDL_Joystick* joystick = nullptr;
-    if (SDL_NumJoysticks() > 0) {
-        joystick = SDL_JoystickOpen(0);
-    }
-
-    Point snake[MAX_SNAKE];
-    int snakeLen = 3;
-    Direction dir = DIR_RIGHT;
-    Direction nextDir = DIR_RIGHT;
-    Point food = { 20, 11 };
-    int score = 0;
-    int bestScore = 0;
-    bool gameOver = false;
-    bool running = true;
-
-    resetGame(snake, &snakeLen, &dir, &nextDir, &food, &score, &gameOver);
-
-    uint32_t lastTick = SDL_GetTicks();
-    SDL_Event event;
-
-    while (running) {
-        while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_QUIT) {
-                running = false;
-            } else if (event.type == SDL_JOYDEVICEADDED && !joystick) {
-                joystick = SDL_JoystickOpen(event.jdevice.which);
-            } else if (event.type == SDL_JOYHATMOTION) {
-                uint8_t hat = event.jhat.value;
-                if ((hat & SDL_HAT_UP) && dir != DIR_DOWN) nextDir = DIR_UP;
-                else if ((hat & SDL_HAT_DOWN) && dir != DIR_UP) nextDir = DIR_DOWN;
-                else if ((hat & SDL_HAT_LEFT) && dir != DIR_RIGHT) nextDir = DIR_LEFT;
-                else if ((hat & SDL_HAT_RIGHT) && dir != DIR_LEFT) nextDir = DIR_RIGHT;
-            } else if (event.type == SDL_JOYAXISMOTION) {
-                const int DEADZONE = 14000;
-                if (event.jaxis.axis == 0) {
-                    if (event.jaxis.value < -DEADZONE && dir != DIR_RIGHT) nextDir = DIR_LEFT;
-                    else if (event.jaxis.value > DEADZONE && dir != DIR_LEFT) nextDir = DIR_RIGHT;
-                } else if (event.jaxis.axis == 1) {
-                    if (event.jaxis.value < -DEADZONE && dir != DIR_DOWN) nextDir = DIR_UP;
-                    else if (event.jaxis.value > DEADZONE && dir != DIR_UP) nextDir = DIR_DOWN;
-                }
-            } else if (event.type == SDL_JOYBUTTONDOWN) {
-                rngState ^= SDL_GetTicks();
-                if (event.jbutton.button == 9 || event.jbutton.button == 7) {
-                    running = false;
-                } else if (gameOver) {
-                    resetGame(snake, &snakeLen, &dir, &nextDir, &food, &score, &gameOver);
-                }
-            }
-        }
-
-        uint32_t now = SDL_GetTicks();
-        uint32_t stepMs = (score * 2 < 50) ? (uint32_t)(115 - score * 2) : 65u;
-
-        if (!gameOver && (now - lastTick >= stepMs)) {
-            lastTick = now;
-            dir = nextDir;
-
-            Point head = snake[0];
-            if (dir == DIR_UP) head.y -= 1;
-            else if (dir == DIR_DOWN) head.y += 1;
-            else if (dir == DIR_LEFT) head.x -= 1;
-            else if (dir == DIR_RIGHT) head.x += 1;
-
-            if (head.x < 0 || head.x >= GRID_W || head.y < 0 || head.y >= GRID_H) {
-                gameOver = true;
-            } else {
-                for (int i = 0; i < snakeLen; ++i) {
-                    if (snake[i].x == head.x && snake[i].y == head.y) {
-                        gameOver = true;
-                        break;
-                    }
-                }
-            }
-
-            if (!gameOver) {
-                bool ate = (head.x == food.x && head.y == food.y);
-                int moveLimit = (ate && snakeLen < MAX_SNAKE) ? snakeLen : (snakeLen - 1);
-                for (int i = moveLimit; i > 0; --i) {
-                    snake[i] = snake[i - 1];
-                }
-                snake[0] = head;
-
-                if (ate) {
-                    if (snakeLen < MAX_SNAKE) snakeLen += 1;
-                    score += 1;
-                    if (score > bestScore) bestScore = score;
-                    food = spawnFood(snake, snakeLen);
-                }
-            }
-        }
-
-        SDL_SetRenderDrawColor(renderer, 10, 15, 28, 255);
-        SDL_RenderClear(renderer);
-
-        SDL_Rect hudBar = { OFFSET_X, 30, GRID_W * CELL_SIZE, 80 };
-        SDL_SetRenderDrawColor(renderer, 20, 30, 50, 255);
-        SDL_RenderFillRect(renderer, &hudBar);
-
-        SDL_SetRenderDrawColor(renderer, 52, 211, 153, 255);
-        drawNumber(renderer, score, OFFSET_X + 30, 45, 10);
-
-        SDL_SetRenderDrawColor(renderer, 251, 191, 36, 255);
-        drawNumber(renderer, bestScore, OFFSET_X + GRID_W * CELL_SIZE - 180, 45, 10);
-
-        SDL_Rect arena = { OFFSET_X, OFFSET_Y, GRID_W * CELL_SIZE, GRID_H * CELL_SIZE };
-        SDL_SetRenderDrawColor(renderer, 15, 23, 42, 255);
-        SDL_RenderFillRect(renderer, &arena);
-
-        SDL_SetRenderDrawColor(renderer, 24, 35, 58, 255);
-        for (int gx = 1; gx < GRID_W; ++gx) {
-            SDL_RenderDrawLine(renderer, OFFSET_X + gx * CELL_SIZE, OFFSET_Y,
-                               OFFSET_X + gx * CELL_SIZE, OFFSET_Y + GRID_H * CELL_SIZE);
-        }
-        for (int gy = 1; gy < GRID_H; ++gy) {
-            SDL_RenderDrawLine(renderer, OFFSET_X, OFFSET_Y + gy * CELL_SIZE,
-                               OFFSET_X + GRID_W * CELL_SIZE, OFFSET_Y + gy * CELL_SIZE);
-        }
-
-        if (gameOver) {
-            SDL_SetRenderDrawColor(renderer, 244, 63, 94, 255);
-        } else {
-            SDL_SetRenderDrawColor(renderer, 56, 189, 248, 255);
-        }
-        SDL_RenderDrawRect(renderer, &arena);
-
-        SDL_Rect foodRect = {
-            OFFSET_X + food.x * CELL_SIZE + 5,
-            OFFSET_Y + food.y * CELL_SIZE + 5,
-            CELL_SIZE - 10,
-            CELL_SIZE - 10
-        };
-        SDL_SetRenderDrawColor(renderer, 244, 63, 94, 255);
-        SDL_RenderFillRect(renderer, &foodRect);
-
-        for (int i = 0; i < snakeLen; ++i) {
-            SDL_Rect seg = {
-                OFFSET_X + snake[i].x * CELL_SIZE + 3,
-                OFFSET_Y + snake[i].y * CELL_SIZE + 3,
-                CELL_SIZE - 6,
-                CELL_SIZE - 6
-            };
-            if (i == 0) {
-                SDL_SetRenderDrawColor(renderer, 56, 189, 248, 255);
-            } else {
-                SDL_SetRenderDrawColor(renderer, 16, 185, 129, 255);
-            }
-            SDL_RenderFillRect(renderer, &seg);
-        }
-
-        if (gameOver) {
-            SDL_Rect overBox = { 660, 440, 600, 220 };
-            SDL_SetRenderDrawColor(renderer, 30, 15, 25, 240);
-            SDL_RenderFillRect(renderer, &overBox);
-            SDL_SetRenderDrawColor(renderer, 244, 63, 94, 255);
-            SDL_RenderDrawRect(renderer, &overBox);
-
-            SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-            drawNumber(renderer, score, 910, 505, 18);
-        }
-
-        SDL_RenderPresent(renderer);
-        SDL_Delay(16);
-    }
-
-    if (joystick) SDL_JoystickClose(joystick);
-    SDL_DestroyRenderer(renderer);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-    return 0;
+static void favorites(){
+ header("FAVORITES  /  PERSONAL SHORTLIST");
+ text("YOUR FAVORITES",80,230,4,WHITE);
+ panel(80,320,1760,360);
+ text("NO FAVORITES YET",130,390,4,CYAN);
+ text("The first version provides the interface and navigation.",130,465,2,MUTED);
+ text("A future update can add a user-managed local catalog.",130,510,2,MUTED);
+}
+static void systemInfo(){
+ header("SYSTEM  /  APPLICATION INFORMATION");
+ panel(80,230,1760,570);
+ text("NEXORA GAME STUDIO",130,290,5,WHITE);
+ text("VERSION",130,410,2,MUTED);text("0.1.0  /  FOUNDATION BUILD",130,450,3,CYAN);
+ text("RENDERER",130,530,2,MUTED);
+ SDL_RendererInfo info{}; SDL_GetRendererInfo(ren,&info);
+ text(info.name?info.name:"SDL RENDERER",130,570,3,WHITE);
+ text("DISPLAY",1000,410,2,MUTED);text("1920 X 1080 TARGET",1000,450,3,WHITE);
+ text("NETWORK",1000,530,2,MUTED);text("NOT REQUIRED",1000,570,3,GREEN);
+}
+static void settings(){
+ header("SETTINGS  /  DISPLAY");
+ text("APPEARANCE",90,250,4,WHITE);
+ panel(80,330,1760,130);text("ACCENT COLOR",125,375,3,MUTED);
+ text(theme?"VIOLET":"NEXORA CYAN",800,375,3,CYAN);
+ text("PRESS X TO CHANGE THE ACCENT",125,420,2,MUTED);
+ panel(80,500,1760,130);text("NAVIGATION",125,545,3,MUTED);
+ text("DPAD / LEFT STICK / X / O / OPTIONS",800,545,2,WHITE);
+}
+int main(int argc,char**argv){
+ (void)argc;(void)argv;
+ if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER|SDL_INIT_JOYSTICK)!=0)return 1;
+ win=SDL_CreateWindow("NEXORA GAME STUDIO",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,W,H,SDL_WINDOW_SHOWN);
+ if(!win){SDL_Quit();return 2;}
+ ren=SDL_CreateRenderer(win,-1,SDL_RENDERER_ACCELERATED);
+ if(!ren)ren=SDL_CreateRenderer(win,-1,SDL_RENDERER_SOFTWARE);
+ if(!ren){SDL_DestroyWindow(win);SDL_Quit();return 3;}
+ SDL_GameController*pad=nullptr;
+ for(int i=0;i<SDL_NumJoysticks();++i)if(SDL_IsGameController(i)){pad=SDL_GameControllerOpen(i);break;}
+ while(running){
+  SDL_Event e;
+  while(SDL_PollEvent(&e)){
+   if(e.type==SDL_QUIT)running=false;
+   if(e.type==SDL_KEYDOWN){
+    if(e.key.keysym.sym==SDLK_ESCAPE)running=false;
+    if(e.key.keysym.sym==SDLK_RIGHT||e.key.keysym.sym==SDLK_DOWN)selected=(selected+1)%3;
+    if(e.key.keysym.sym==SDLK_LEFT||e.key.keysym.sym==SDLK_UP)selected=(selected+2)%3;
+    if(e.key.keysym.sym==SDLK_RETURN){if(page==0)page=selected+1;else if(page==4)theme=!theme;}
+    if(e.key.keysym.sym==SDLK_BACKSPACE)page=0;
+   }
+   if(e.type==SDL_CONTROLLERBUTTONDOWN){
+    auto b=e.cbutton.button;
+    if(b==SDL_CONTROLLER_BUTTON_START)running=false;
+    else if(b==SDL_CONTROLLER_BUTTON_B||b==SDL_CONTROLLER_BUTTON_BACK)page=0;
+    else if(b==SDL_CONTROLLER_BUTTON_DPAD_RIGHT||b==SDL_CONTROLLER_BUTTON_DPAD_DOWN)selected=(selected+1)%4;
+    else if(b==SDL_CONTROLLER_BUTTON_DPAD_LEFT||b==SDL_CONTROLLER_BUTTON_DPAD_UP)selected=(selected+3)%4;
+    else if(b==SDL_CONTROLLER_BUTTON_A){if(page==0)page=selected+1;else if(page==4)theme=!theme;}
+   }
+  }
+  color(BG);SDL_RenderClear(ren);
+  if(page==0)dashboard();else if(page==1)library();else if(page==2)favorites();else if(page==3)systemInfo();else settings();
+  if(theme){color({175,110,255,255});SDL_Rect r{0,0,W,8};SDL_RenderFillRect(ren,&r);}
+  SDL_RenderPresent(ren);SDL_Delay(16);
+ }
+ if(pad)SDL_GameControllerClose(pad);
+ SDL_DestroyRenderer(ren);SDL_DestroyWindow(win);SDL_Quit();return 0;
 }
