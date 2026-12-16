@@ -16,18 +16,28 @@ LIBS := -lc -lkernel -lc++ -lm \
         -lScePad -lSceUserService -lSceSystemService \
         -lSceAudioOut -lSceIme -lSDL2
 
-CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -O2 \
-            -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include
-CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 -std=c++17
-LDFLAGS  := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
-            -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
+CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -O2 \
+          -isysroot $(TOOLCHAIN) \
+          -isystem $(TOOLCHAIN)/include
+
+# FIX: Enable GNU/POSIX declarations required by OpenOrbis libc++
+CXXFLAGS := $(CFLAGS) -D_GNU_SOURCE \
+            -isystem $(TOOLCHAIN)/include/c++/v1 \
+            -std=c++17
+
+LDFLAGS := -m elf_x86_64 -pie \
+           --script $(TOOLCHAIN)/link.x \
+           --eh-frame-hdr \
+           -L$(TOOLCHAIN)/lib \
+           $(LIBS) \
+           $(TOOLCHAIN)/lib/crt1.o
 
 CPPFILES := $(wildcard $(SDIR)/*.cpp)
-OBJS     := $(patsubst $(SDIR)/%.cpp,$(ODIR)/%.o,$(CPPFILES))
+OBJS := $(patsubst $(SDIR)/%.cpp,$(ODIR)/%.o,$(CPPFILES))
 
-PKGTOOL      := $(TOOLCHAIN)/bin/linux/PkgTool.Core
+PKGTOOL := $(TOOLCHAIN)/bin/linux/PkgTool.Core
 CREATE_FSELF := $(TOOLCHAIN)/bin/linux/create-fself
-CREATE_GP4   := $(TOOLCHAIN)/bin/linux/create-gp4
+CREATE_GP4 := $(TOOLCHAIN)/bin/linux/create-gp4
 
 all: $(CONTENT_ID).pkg
 
