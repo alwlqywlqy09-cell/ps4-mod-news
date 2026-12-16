@@ -7,7 +7,9 @@ int main(int argc, char* argv[]) {
     (void)argv;
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) < 0) {
-        return -1;
+        if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+            return -1;
+        }
     }
 
     SDL_Window* window = SDL_CreateWindow(
@@ -16,16 +18,17 @@ int main(int argc, char* argv[]) {
         SDL_WINDOWPOS_CENTERED,
         1920,
         1080,
-        SDL_WINDOW_FULLSCREEN
+        SDL_WINDOW_SHOWN
     );
     if (!window) {
         SDL_Quit();
         return -1;
     }
 
-    SDL_Renderer* renderer = SDL_CreateRenderer(
-        window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC
-    );
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    if (!renderer) {
+        renderer = SDL_CreateRenderer(window, -1, 0);
+    }
     if (!renderer) {
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -106,3 +109,4 @@ int main(int argc, char* argv[]) {
     SDL_Quit();
     return 0;
 }
+
