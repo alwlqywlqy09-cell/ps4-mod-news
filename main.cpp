@@ -6,10 +6,8 @@ int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) < 0) {
-        if (SDL_Init(SDL_INIT_VIDEO) < 0) {
-            return -1;
-        }
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) < 0) {
+        return -1;
     }
 
     SDL_Window* window = SDL_CreateWindow(
@@ -35,12 +33,9 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    SDL_GameController* controller = nullptr;
-    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
-        if (SDL_IsGameController(i)) {
-            controller = SDL_GameControllerOpen(i);
-            if (controller) break;
-        }
+    SDL_Joystick* joystick = nullptr;
+    if (SDL_NumJoysticks() > 0) {
+        joystick = SDL_JoystickOpen(0);
     }
 
     uint8_t bgR = 15, bgG = 23, bgB = 42;
@@ -51,27 +46,19 @@ int main(int argc, char* argv[]) {
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_QUIT) {
                 running = false;
-            } else if (event.type == SDL_CONTROLLERDEVICEADDED && !controller) {
-                controller = SDL_GameControllerOpen(event.cdevice.which);
-            } else if (event.type == SDL_CONTROLLERBUTTONDOWN) {
-                switch (event.cbutton.button) {
-                    case SDL_CONTROLLER_BUTTON_A: // Cross (X) -> Blue
-                        bgR = 30; bgG = 64; bgB = 175;
-                        break;
-                    case SDL_CONTROLLER_BUTTON_B: // Circle (O) -> Red
-                        bgR = 153; bgG = 27; bgB = 27;
-                        break;
-                    case SDL_CONTROLLER_BUTTON_X: // Square -> Purple
-                        bgR = 107; bgG = 33; bgB = 168;
-                        break;
-                    case SDL_CONTROLLER_BUTTON_Y: // Triangle -> Green
-                        bgR = 22; bgG = 101; bgB = 52;
-                        break;
-                    case SDL_CONTROLLER_BUTTON_START: // Options -> Exit
-                        running = false;
-                        break;
-                    default:
-                        break;
+            } else if (event.type == SDL_JOYDEVICEADDED && !joystick) {
+                joystick = SDL_JoystickOpen(event.jdevice.which);
+            } else if (event.type == SDL_JOYBUTTONDOWN) {
+                // زر Options يغلق التطبيق، وبقية الأزرار تغير لون الخلفية
+                if (event.jbutton.button == 9 || event.jbutton.button == 7) {
+                    running = false;
+                } else {
+                    switch (event.jbutton.button % 4) {
+                        case 0: bgR = 30;  bgG = 64;  bgB = 175; break; // أزرق
+                        case 1: bgR = 153; bgG = 27;  bgB = 27;  break; // أحمر
+                        case 2: bgR = 107; bgG = 33;  bgB = 168; break; // بنفسجي
+                        case 3: bgR = 22;  bgG = 101; bgB = 52;  break; // أخضر
+                    }
                 }
             }
         }
@@ -103,10 +90,9 @@ int main(int argc, char* argv[]) {
         SDL_RenderPresent(renderer);
     }
 
-    if (controller) SDL_GameControllerClose(controller);
+    if (joystick) SDL_JoystickClose(joystick);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 0;
 }
-
