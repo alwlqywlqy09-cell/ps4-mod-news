@@ -1,8 +1,6 @@
 #include <SDL2/SDL.h>
-#include <vector>
-#include <cstdlib>
-#include <ctime>
-#include <cstdint>
+#include <stdint.h>
+#include <stdbool.h>
 
 struct Point {
     int x;
@@ -12,12 +10,12 @@ struct Point {
 enum Direction { DIR_UP, DIR_DOWN, DIR_LEFT, DIR_RIGHT };
 
 static const int CELL_SIZE = 40;
-static const int GRID_W = 40; // 1600 px
-static const int GRID_H = 22; // 880 px
+static const int GRID_W = 40;
+static const int GRID_H = 22;
+static const int MAX_SNAKE = GRID_W * GRID_H;
 static const int OFFSET_X = (1920 - GRID_W * CELL_SIZE) / 2;
 static const int OFFSET_Y = 140;
 
-// 3x5 bitmap font for digits 0-9
 static const uint8_t DIGITS[10][5] = {
     {0b111, 0b101, 0b101, 0b101, 0b111}, // 0
     {0b010, 0b110, 0b010, 0b010, 0b111}, // 1
@@ -30,6 +28,17 @@ static const uint8_t DIGITS[10][5] = {
     {0b111, 0b101, 0b111, 0b101, 0b111}, // 8
     {0b111, 0b101, 0b111, 0b001, 0b111}  // 9
 };
+
+static uint32_t rngState = 2463534242u;
+
+static uint32_t nextRand() {
+    uint32_t x = rngState;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    rngState = x;
+    return x;
+}
 
 static void drawDigit(SDL_Renderer* r, int d, int x, int y, int scale) {
     if (d < 0 || d > 9) return;
@@ -59,29 +68,43 @@ static void drawNumber(SDL_Renderer* r, int num, int x, int y, int scale) {
     }
 }
 
-static Point spawnFood(const std::vector<Point>& snake) {
-    while (true) {
-        Point p = { std::rand() % GRID_W, std::rand() % GRID_H };
+static Point spawnFood(const Point* snake, int snakeLen) {
+    for (int tries = 0; tries < 2000; ++tries) {
+        Point p = { (int)(nextRand() % GRID_W), (int)(nextRand() % GRID_H) };
         bool onSnake = false;
-        for (const auto& s : snake) {
-            if (s.x == p.x && s.y == p.y) {
+        for (int i = 0; i < snakeLen; ++i) {
+            if (snake[i].x == p.x && snake[i].y == p.y) {
                 onSnake = true;
                 break;
             }
         }
         if (!onSnake) return p;
     }
+    return { 0, 0 };
+}
+
+static void resetGame(Point* snake, int* snakeLen, Direction* dir, Direction* nextDir,
+                      Point* food, int* score, bool* gameOver) {
+    snake[0] = { 10, 11 };
+    snake[1] = { 9, 11 };
+    snake[2] = { 8, 11 };
+    *snakeLen = 3;
+    *dir = DIR_RIGHT;
+    *nextDir = DIR_RIGHT;
+    *food = spawnFood(snake, *snakeLen);
+    *score = 0;
+    *gameOver = false;
 }
 
 int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
 
-    std::srand(static_cast<unsigned>(std::time(nullptr)));
-
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) < 0) {
         return -1;
     }
+
+    rngState ^= SDL_GetTicks() + 1337u;
 
     SDL_Window* window = SDL_CreateWindow(
         "PS4 Neon Snake",
@@ -111,7 +134,8 @@ int main(int argc, char* argv[]) {
         joystick = SDL_JoystickOpen(0);
     }
 
-    std::vector<Point> snake;
+    Point snake[MAX_SNAKE];
+    int snakeLen = 3;
     Direction dir = DIR_RIGHT;
     Direction nextDir = DIR_RIGHT;
     Point food = { 20, 11 };
@@ -120,18 +144,7 @@ int main(int argc, char* argv[]) {
     bool gameOver = false;
     bool running = true;
 
-    auto resetGame = [&]() {
-        snake.clear();
-        snake.push_back({ 10, 11 });
-        snake.push_back({ 9, 11 });
-        snake.push_back({ 8, 11 });
-        dir = DIR_RIGHT;
-        nextDir = DIR_RIGHT;
-        food = spawnFood(snake);
-        score = 0;
-        gameOver = false;
-    };
-    resetGame();
+    resetGame(snake, &snakeLen, &dir, &nextDir, &food, &score, &gameOver);
 
     uint32_t lastTick = SDL_GetTicks();
     SDL_Event event;
@@ -158,16 +171,17 @@ int main(int argc, char* argv[]) {
                     else if (event.jaxis.value > DEADZONE && dir != DIR_UP) nextDir = DIR_DOWN;
                 }
             } else if (event.type == SDL_JOYBUTTONDOWN) {
+                rngState ^= SDL_GetTicks();
                 if (event.jbutton.button == 9 || event.jbutton.button == 7) {
-                    running = false; // Options exits
+                    running = false;
                 } else if (gameOver) {
-                    resetGame(); // Any face button restarts
+                    resetGame(snake, &snakeLen, &dir, &nextDir, &food, &score, &gameOver);
                 }
             }
         }
 
         uint32_t now = SDL_GetTicks();
-        uint32_t stepMs = (score * 2 < 50) ? (115 - score * 2) : 65;
+        uint32_t stepMs = (score * 2 < 50) ? (uint32_t)(115 - score * 2) : 65u;
 
         if (!gameOver && (now - lastTick >= stepMs)) {
             lastTick = now;
@@ -179,13 +193,11 @@ int main(int argc, char* argv[]) {
             else if (dir == DIR_LEFT) head.x -= 1;
             else if (dir == DIR_RIGHT) head.x += 1;
 
-            // Check wall collision
             if (head.x < 0 || head.x >= GRID_W || head.y < 0 || head.y >= GRID_H) {
                 gameOver = true;
             } else {
-                // Check self collision
-                for (const auto& s : snake) {
-                    if (s.x == head.x && s.y == head.y) {
+                for (int i = 0; i < snakeLen; ++i) {
+                    if (snake[i].x == head.x && snake[i].y == head.y) {
                         gameOver = true;
                         break;
                     }
@@ -193,34 +205,35 @@ int main(int argc, char* argv[]) {
             }
 
             if (!gameOver) {
-                snake.insert(snake.begin(), head);
-                if (head.x == food.x && head.y == food.y) {
+                bool ate = (head.x == food.x && head.y == food.y);
+                int moveLimit = (ate && snakeLen < MAX_SNAKE) ? snakeLen : (snakeLen - 1);
+                for (int i = moveLimit; i > 0; --i) {
+                    snake[i] = snake[i - 1];
+                }
+                snake[0] = head;
+
+                if (ate) {
+                    if (snakeLen < MAX_SNAKE) snakeLen += 1;
                     score += 1;
                     if (score > bestScore) bestScore = score;
-                    food = spawnFood(snake);
-                } else {
-                    snake.pop_back();
+                    food = spawnFood(snake, snakeLen);
                 }
             }
         }
 
-        // Background
         SDL_SetRenderDrawColor(renderer, 10, 15, 28, 255);
         SDL_RenderClear(renderer);
 
-        // Top HUD bar
         SDL_Rect hudBar = { OFFSET_X, 30, GRID_W * CELL_SIZE, 80 };
         SDL_SetRenderDrawColor(renderer, 20, 30, 50, 255);
         SDL_RenderFillRect(renderer, &hudBar);
 
-        // Score (left, emerald) & Best Score (right, amber)
         SDL_SetRenderDrawColor(renderer, 52, 211, 153, 255);
         drawNumber(renderer, score, OFFSET_X + 30, 45, 10);
 
         SDL_SetRenderDrawColor(renderer, 251, 191, 36, 255);
         drawNumber(renderer, bestScore, OFFSET_X + GRID_W * CELL_SIZE - 180, 45, 10);
 
-        // Arena background & subtle grid
         SDL_Rect arena = { OFFSET_X, OFFSET_Y, GRID_W * CELL_SIZE, GRID_H * CELL_SIZE };
         SDL_SetRenderDrawColor(renderer, 15, 23, 42, 255);
         SDL_RenderFillRect(renderer, &arena);
@@ -235,7 +248,6 @@ int main(int argc, char* argv[]) {
                                OFFSET_X + GRID_W * CELL_SIZE, OFFSET_Y + gy * CELL_SIZE);
         }
 
-        // Arena border
         if (gameOver) {
             SDL_SetRenderDrawColor(renderer, 244, 63, 94, 255);
         } else {
@@ -243,7 +255,6 @@ int main(int argc, char* argv[]) {
         }
         SDL_RenderDrawRect(renderer, &arena);
 
-        // Food
         SDL_Rect foodRect = {
             OFFSET_X + food.x * CELL_SIZE + 5,
             OFFSET_Y + food.y * CELL_SIZE + 5,
@@ -253,8 +264,7 @@ int main(int argc, char* argv[]) {
         SDL_SetRenderDrawColor(renderer, 244, 63, 94, 255);
         SDL_RenderFillRect(renderer, &foodRect);
 
-        // Snake
-        for (size_t i = 0; i < snake.size(); ++i) {
+        for (int i = 0; i < snakeLen; ++i) {
             SDL_Rect seg = {
                 OFFSET_X + snake[i].x * CELL_SIZE + 3,
                 OFFSET_Y + snake[i].y * CELL_SIZE + 3,
@@ -262,14 +272,13 @@ int main(int argc, char* argv[]) {
                 CELL_SIZE - 6
             };
             if (i == 0) {
-                SDL_SetRenderDrawColor(renderer, 56, 189, 248, 255); // Head
+                SDL_SetRenderDrawColor(renderer, 56, 189, 248, 255);
             } else {
-                SDL_SetRenderDrawColor(renderer, 16, 185, 129, 255); // Body
+                SDL_SetRenderDrawColor(renderer, 16, 185, 129, 255);
             }
             SDL_RenderFillRect(renderer, &seg);
         }
 
-        // Game Over banner
         if (gameOver) {
             SDL_Rect overBox = { 660, 440, 600, 220 };
             SDL_SetRenderDrawColor(renderer, 30, 15, 25, 240);
@@ -277,7 +286,6 @@ int main(int argc, char* argv[]) {
             SDL_SetRenderDrawColor(renderer, 244, 63, 94, 255);
             SDL_RenderDrawRect(renderer, &overBox);
 
-            // Show final score centered in the Game Over box
             SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
             drawNumber(renderer, score, 910, 505, 18);
         }
