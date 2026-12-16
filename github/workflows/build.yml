@@ -1,0 +1,59 @@
+name: Build PS4 Homebrew PKG
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fix folder structure
+        run: |
+          mkdir -p src pkg/sce_sys pkg/sce_module
+          if [ -f main.cpp ] && [ ! -f src/main.cpp ]; then mv main.cpp src/main.cpp; fi
+          if [ -f icon0.png ] && [ ! -f pkg/sce_sys/icon0.png ]; then mv icon0.png pkg/sce_sys/icon0.png; fi
+
+      - name: Install LLVM 18 and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 make curl build-essential
+          mkdir -p "$HOME/bin"
+          ln -sf /usr/bin/clang-18 "$HOME/bin/clang"
+          ln -sf /usr/bin/clang++-18 "$HOME/bin/clang++"
+          ln -sf /usr/bin/lld-18 "$HOME/bin/ld.lld"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Download OpenOrbis PS4 Toolchain v0.5.4
+        run: |
+          curl -L -o toolchain.tar.gz https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          sudo mkdir -p /opt/openorbis
+          sudo tar -xzf toolchain.tar.gz -C /opt/openorbis
+          rm toolchain.tar.gz
+          echo "OO_PS4_TOOLCHAIN=/opt/openorbis/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+
+      - name: Build OpenSSL 1.1 for PkgTool.Core
+        run: |
+          curl -L -o openssl.tar.gz https://www.openssl.org/source/openssl-1.1.1w.tar.gz
+          tar -xzf openssl.tar.gz
+          cd openssl-1.1.1w
+          ./Configure --prefix="$HOME/openssl1.1" --openssldir="$HOME/openssl1.1/ssl" shared no-tests linux-x86_64
+          make -j"$(nproc)"
+          mkdir -p "$HOME/openssl1.1/lib"
+          cp libssl.so.1.1 libcrypto.so.1.1 "$HOME/openssl1.1/lib/"
+          echo "LD_LIBRARY_PATH=$HOME/openssl1.1/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
+
+      - name: Build PKG
+        run: make
+
+      - name: Upload PKG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps4-homebrew-pkg
+          path: "*.pkg"
+          if-no-files-found: error
