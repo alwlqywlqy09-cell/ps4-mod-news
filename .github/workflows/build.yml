@@ -1,4 +1,4 @@
-name: Build PS4 Homebrew PKG
+name: Build PS4 Homebrew PKG and PRX
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-pkg:
+  build-all:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -15,11 +15,13 @@ jobs:
       - name: Install LLVM 18 and build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 make curl build-essential
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make curl git build-essential
           mkdir -p "$HOME/bin"
           ln -sf /usr/bin/clang-18 "$HOME/bin/clang"
           ln -sf /usr/bin/clang++-18 "$HOME/bin/clang++"
           ln -sf /usr/bin/lld-18 "$HOME/bin/ld.lld"
+          ln -sf /usr/bin/llvm-ar-18 "$HOME/bin/llvm-ar"
+          ln -sf /usr/bin/llvm-ranlib-18 "$HOME/bin/llvm-ranlib"
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Download OpenOrbis PS4 Toolchain v0.5.4
@@ -55,9 +57,26 @@ jobs:
       - name: Build PKG
         run: make
 
-      - name: Upload PKG Artifact
+      - name: Build PRX (gamepad_helper.prx)
+        run: |
+          mkdir -p /tmp/gh_plugins
+          cd /tmp/gh_plugins
+          git clone --recursive https://github.com/GoldHEN/GoldHEN_Plugins_Repository.git
+          if [ -d "GoldHEN_Plugins_Repository/GoldHEN_Plugins_SDK/source" ]; then
+            export GOLDHEN_SDK="/tmp/gh_plugins/GoldHEN_Plugins_Repository/GoldHEN_Plugins_SDK"
+          else
+            git clone https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git /tmp/gh_plugins/GoldHEN_Plugins_SDK
+            export GOLDHEN_SDK="/tmp/gh_plugins/GoldHEN_Plugins_SDK"
+          fi
+          make -C GoldHEN_Plugins_Repository
+          PRX_FILE=$(find GoldHEN_Plugins_Repository -name "gamepad_helper.prx" | head -n 1)
+          cp "$PRX_FILE" "$GITHUB_WORKSPACE/gamepad_helper.prx"
+
+      - name: Upload PKG and PRX Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ps4-homebrew-pkg
-          path: "*.pkg"
+          name: ps4-homebrew-pkg-and-prx
+          path: |
+            *.pkg
+            *.prx
           if-no-files-found: error
