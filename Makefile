@@ -3,41 +3,34 @@ CC        := clang
 CXX       := clang++
 LD        := ld.lld
 
-TITLE      := My PS4 Homebrew
+TITLE      := NEXORA GAME STUDIO
 VERSION    := 01.00
 TITLE_ID   := BREW00001
 CONTENT_ID := IV0000-$(TITLE_ID)_00-MYPS4HOMEBREW000
 
 ODIR := build
 SDIR := src
+JBCDIR := libjbc
 
 LIBS := -lc -lkernel -lc++ -lm \
         -lSceVideoOut -lSceGnmDriver -lSceSysmodule \
         -lScePad -lSceUserService -lSceSystemService \
         -lSceAudioOut -lSceIme -lSDL2
 
-CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -O2 \
-          -isysroot $(TOOLCHAIN) \
-          -isystem $(TOOLCHAIN)/include
-
-# FIX: Enable GNU/POSIX declarations required by OpenOrbis libc++
-CXXFLAGS := $(CFLAGS) -D_GNU_SOURCE \
-            -isystem $(TOOLCHAIN)/include/c++/v1 \
-            -std=c++17
-
-LDFLAGS := -m elf_x86_64 -pie \
-           --script $(TOOLCHAIN)/link.x \
-           --eh-frame-hdr \
-           -L$(TOOLCHAIN)/lib \
-           $(LIBS) \
-           $(TOOLCHAIN)/lib/crt1.o
+CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -O2 \
+            -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include -I$(JBCDIR)
+CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 -std=c++17
+LDFLAGS  := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
+            -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
 
 CPPFILES := $(wildcard $(SDIR)/*.cpp)
-OBJS := $(patsubst $(SDIR)/%.cpp,$(ODIR)/%.o,$(CPPFILES))
+JBCFILES := $(wildcard $(JBCDIR)/*.c)
+OBJS     := $(patsubst $(SDIR)/%.cpp,$(ODIR)/%.o,$(CPPFILES)) \
+            $(patsubst $(JBCDIR)/%.c,$(ODIR)/jbc_%.o,$(JBCFILES))
 
-PKGTOOL := $(TOOLCHAIN)/bin/linux/PkgTool.Core
+PKGTOOL      := $(TOOLCHAIN)/bin/linux/PkgTool.Core
 CREATE_FSELF := $(TOOLCHAIN)/bin/linux/create-fself
-CREATE_GP4 := $(TOOLCHAIN)/bin/linux/create-gp4
+CREATE_GP4   := $(TOOLCHAIN)/bin/linux/create-gp4
 
 all: $(CONTENT_ID).pkg
 
@@ -46,6 +39,9 @@ $(ODIR):
 
 $(ODIR)/%.o: $(SDIR)/%.cpp | $(ODIR)
 	$(CXX) $(CXXFLAGS) -o $@ $<
+
+$(ODIR)/jbc_%.o: $(JBCDIR)/%.c | $(ODIR)
+	$(CC) $(CFLAGS) -o $@ $<
 
 $(ODIR)/app.elf: $(OBJS)
 	$(LD) $(OBJS) -o $@ $(LDFLAGS)
