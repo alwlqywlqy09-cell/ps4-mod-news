@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <dirent.h>
 
+extern "C" {
+#include "jailbreak.h"
+}
+
 // ============================================================
 // Constants & Data Structures
 // ============================================================
@@ -39,9 +43,25 @@ static int g_favIndices[MAX_GAMES];
 static int g_favCount = 0;
 static char g_lastScanSource[64] = "NONE";
 static int g_scannedDirs = 0;
+static int g_unjailStatus = -99;
 
 // ============================================================
-// 5x7 Crisp Bitmap Font (A-Z, 0-9, Punctuation)
+// Sandbox Escape via libjbc
+// ============================================================
+static int tryUnjail() {
+    struct jbc_cred cr;
+    if (jbc_get_cred(&cr) != 0) return -1;
+    if (jbc_jailbreak_cred(&cr) != 0) return -2;
+    cr.jdir = 0;
+    cr.sceProcType = 0x3800000000000010ULL;
+    cr.sonyCred = 0x40001c0000000000ULL;
+    cr.sceProcCap = 0x900000000000ff00ULL;
+    if (jbc_set_cred(&cr) != 0) return -3;
+    return 0;
+}
+
+// ============================================================
+// 5x7 Crisp Bitmap Font
 // ============================================================
 static void getGlyph5x7(char c, uint8_t out[7]) {
     for (int i = 0; i < 7; ++i) out[i] = 0;
@@ -92,13 +112,10 @@ static void getGlyph5x7(char c, uint8_t out[7]) {
         case '/': out[0]=0x01; out[1]=0x02; out[2]=0x02; out[3]=0x04; out[4]=0x08; out[5]=0x08; out[6]=0x10; break;
         case '+': out[0]=0x00; out[1]=0x04; out[2]=0x04; out[3]=0x1F; out[4]=0x04; out[5]=0x04; out[6]=0x00; break;
         case '*': out[0]=0x00; out[1]=0x15; out[2]=0x0E; out[3]=0x1F; out[4]=0x0E; out[5]=0x15; out[6]=0x00; break;
+        case '=': out[0]=0x00; out[1]=0x00; out[2]=0x1F; out[3]=0x00; out[4]=0x1F; out[5]=0x00; out[6]=0x00; break;
         case '!': out[0]=0x04; out[1]=0x04; out[2]=0x04; out[3]=0x04; out[4]=0x04; out[5]=0x00; out[6]=0x04; break;
-        case '?': out[0]=0x0E; out[1]=0x11; out[2]=0x01; out[3]=0x02; out[4]=0x04; out[5]=0x00; out[6]=0x04; break;
-        case '[': out[0]=0x0E; out[1]=0x08; out[2]=0x08; out[3]=0x08; out[4]=0x08; out[5]=0x08; out[6]=0x0E; break;
-        case ']': out[0]=0x0E; out[1]=0x02; out[2]=0x02; out[3]=0x02; out[4]=0x02; out[5]=0x02; out[6]=0x0E; break;
         case '(': out[0]=0x02; out[1]=0x04; out[2]=0x08; out[3]=0x08; out[4]=0x08; out[5]=0x04; out[6]=0x02; break;
         case ')': out[0]=0x08; out[1]=0x04; out[2]=0x02; out[3]=0x02; out[4]=0x02; out[5]=0x04; out[6]=0x08; break;
-        case '>': out[0]=0x08; out[1]=0x04; out[2]=0x02; out[3]=0x01; out[4]=0x02; out[5]=0x04; out[6]=0x08; break;
         case '&': out[0]=0x0C; out[1]=0x12; out[2]=0x14; out[3]=0x08; out[4]=0x15; out[5]=0x12; out[6]=0x0D; break;
         default: break;
     }
@@ -220,7 +237,7 @@ static bool parseParamSfo(const char* path, GameEntry* entry) {
     fclose(f);
 
     if (sz < 20) return false;
-    if (readU32LE(buf) != 0x46535000u) return false; // "\0PSF"
+    if (readU32LE(buf) != 0x46535000u) return false;
 
     uint32_t keyTableStart  = readU32LE(buf + 8);
     uint32_t dataTableStart = readU32LE(buf + 12);
@@ -242,7 +259,7 @@ static bool parseParamSfo(const char* path, GameEntry* entry) {
         if (dataTableStart + dataOff >= sz) continue;
 
         const char* key = (const char*)(buf + keyTableStart + keyOff);
-        if (dataFmt == 0x0204 || dataFmt == 0x0004) { // UTF-8 string
+        if (dataFmt == 0x0204 || dataFmt == 0x0004) {
             const char* val = (const char*)(buf + dataTableStart + dataOff);
             size_t maxAvail = sz - (dataTableStart + dataOff);
             size_t copyLen = (dataLen < maxAvail) ? dataLen : maxAvail;
@@ -351,6 +368,7 @@ static void scanInstalledGames() {
     scanDirectory("/user/appmeta/external", false);
     scanDirectory("/user/app", true);
     scanDirectory("/mnt/ext0/user/app", true);
+    scanDirectory("/mnt/ext0/user/appmeta", false);
 
     sortGames();
     loadFavorites();
@@ -364,7 +382,10 @@ int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
 
-    // Initialize native PS4 User Service & Pad
+    // 1. Escape PS4 sandbox so we can read /user/appmeta & /user/app
+    g_unjailStatus = tryUnjail();
+
+    // 2. Initialize native PS4 User Service & Pad
     sceUserServiceInitialize(NULL);
     int32_t userId = 0;
     sceUserServiceGetInitialUser(&userId);
@@ -398,13 +419,12 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    // Set DualShock 4 lightbar to cyan
     if (padHandle >= 0) {
         OrbisPadColor col = { 14, 165, 233, 255 };
         scePadSetLightBar(padHandle, &col);
     }
 
-    // Perform real scan of installed PS4 games
+    // 3. Scan real installed games
     scanInstalledGames();
 
     Screen screen = SCR_HOME;
@@ -419,7 +439,8 @@ int main(int argc, char* argv[]) {
     uint32_t lastStickMove = 0;
     bool padConnected = false;
     bool running = true;
-    char statusMsg[64] = "READY";
+    char statusMsg[64];
+    snprintf(statusMsg, sizeof(statusMsg), (g_unjailStatus == 0) ? "UNJAIL OK - %d GAMES" : "UNJAIL ERR %d", (g_unjailStatus == 0) ? g_gameCount : g_unjailStatus);
     uint32_t statusTimer = SDL_GetTicks();
 
     OrbisPadData padData;
@@ -431,7 +452,6 @@ int main(int argc, char* argv[]) {
             if (event.type == SDL_QUIT) running = false;
         }
 
-        // Native libScePad polling
         uint32_t pressed = 0;
         if (padHandle >= 0 && scePadReadState(padHandle, &padData) == 0) {
             padConnected = (padData.connected != 0);
@@ -440,7 +460,6 @@ int main(int argc, char* argv[]) {
             pressed = curr & ~prevButtons;
             prevButtons = curr;
 
-            // Left stick digital mapping with repeat delay
             uint32_t nowMs = SDL_GetTicks();
             if (nowMs - lastStickMove > 180) {
                 if (padData.leftStick.x < 70)       { pressed |= ORBIS_PAD_BUTTON_LEFT;  lastStickMove = nowMs; }
@@ -450,12 +469,10 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Global Exit (Options)
         if (pressed & ORBIS_PAD_BUTTON_OPTIONS) {
             running = false;
         }
 
-        // Global Rescan (Square)
         if (pressed & ORBIS_PAD_BUTTON_SQUARE) {
             scanInstalledGames();
             libCursor = 0; libScroll = 0;
@@ -464,7 +481,6 @@ int main(int argc, char* argv[]) {
             statusTimer = SDL_GetTicks();
         }
 
-        // Screen Navigation
         if (screen == SCR_HOME) {
             if (pressed & ORBIS_PAD_BUTTON_LEFT)  homeCursor = (homeCursor + 2) % 3;
             if (pressed & ORBIS_PAD_BUTTON_RIGHT) homeCursor = (homeCursor + 1) % 3;
@@ -521,8 +537,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Clear status after 3s
-        if (SDL_GetTicks() - statusTimer > 3000) {
+        if (SDL_GetTicks() - statusTimer > 4000) {
             snprintf(statusMsg, sizeof(statusMsg), "READY");
         }
 
@@ -530,10 +545,8 @@ int main(int argc, char* argv[]) {
         // Render Frame
         // ============================================================
         fillRect(renderer, 0, 0, SCREEN_W, SCREEN_H, 10, 15, 28);
-        // Subtle top glow bar
         fillRect(renderer, 0, 0, SCREEN_W, 6, 56, 189, 248);
 
-        // Header
         drawText(renderer, "NEXORA GAME STUDIO", 80, 48, 5, 56, 189, 248);
         drawText(renderer, "YOUR CONSOLE COMPANION", 80, 96, 2, 148, 163, 184);
 
@@ -546,14 +559,14 @@ int main(int argc, char* argv[]) {
         if (screen == SCR_HOME) {
             drawText(renderer, "WELCOME BACK", 80, 180, 3, 148, 163, 184);
             drawText(renderer, "YOUR GAMES, YOUR SPACE", 80, 218, 6, 248, 250, 252);
-            drawText(renderer, "NATIVE DUALSHOCK 4 INPUT  |  REAL PARAM.SFO SCANNER", 80, 280, 2, 100, 116, 139);
+            drawText(renderer, (g_unjailStatus == 0) ? "SANDBOX: UNJAILED (FULL ACCESS)" : "SANDBOX: RESTRICTED", 80, 280, 2, (g_unjailStatus == 0) ? 52 : 248, (g_unjailStatus == 0) ? 211 : 113, (g_unjailStatus == 0) ? 153 : 113);
 
             const char* cardIdx[3]   = { "01  LIBRARY", "02  FAVORITES", "03  SYSTEM" };
             const char* cardTitle[3] = { "GAME LIBRARY", "FAVORITES", "SYSTEM INFO" };
             char cardSub[3][48];
             snprintf(cardSub[0], sizeof(cardSub[0]), "%d INSTALLED TITLES FOUND", g_gameCount);
             snprintf(cardSub[1], sizeof(cardSub[1]), "%d STARRED FAVORITE GAMES", g_favCount);
-            snprintf(cardSub[2], sizeof(cardSub[2]), "PAD & STORAGE DIAGNOSTICS");
+            snprintf(cardSub[2], sizeof(cardSub[2]), "PAD & UNJAIL DIAGNOSTICS");
 
             for (int i = 0; i < 3; ++i) {
                 int cx = 80 + i * 600;
@@ -575,7 +588,6 @@ int main(int argc, char* argv[]) {
                 drawText(renderer, cardSub[i], cx + 36, cy + 195, 2, 148, 163, 184);
             }
 
-            // Quick Status Strip
             fillRect(renderer, 80, 720, 1760, 185, 19, 28, 46);
             strokeRect(renderer, 80, 720, 1760, 185, 2, 45, 58, 82);
 
@@ -598,16 +610,15 @@ int main(int argc, char* argv[]) {
             drawText(renderer, isFavView ? "FAVORITE GAMES" : "GAME LIBRARY", 80, 168, 4, 248, 250, 252);
 
             char infoLine[80];
-            snprintf(infoLine, sizeof(infoLine), "SHOWING %d TITLES  |  SOURCE: %s", total, g_lastScanSource);
+            snprintf(infoLine, sizeof(infoLine), "SHOWING %d TITLES  SOURCE: %s", total, g_lastScanSource);
             drawText(renderer, infoLine, 80, 214, 2, 148, 163, 184);
 
-            // Left List Panel
             fillRect(renderer, 80, 252, 1080, 668, 19, 28, 46);
             strokeRect(renderer, 80, 252, 1080, 668, 2, 45, 58, 82);
 
             if (total == 0) {
                 drawText(renderer, isFavView ? "NO FAVORITE GAMES YET" : "NO READABLE GAMES FOUND", 140, 480, 3, 248, 113, 113);
-                drawText(renderer, isFavView ? "PRESS TRIANGLE OR X IN LIBRARY TO STAR A GAME" : "SANDBOX MAY RESTRICT /USER/APPMETA ON THIS FW", 140, 535, 2, 148, 163, 184);
+                drawText(renderer, isFavView ? "PRESS TRIANGLE OR X IN LIBRARY TO STAR A GAME" : "CHECK UNJAIL STATUS IN SYSTEM INFO", 140, 535, 2, 148, 163, 184);
                 drawText(renderer, "PRESS SQUARE TO RESCAN STORAGE", 140, 580, 2, 56, 189, 248);
             } else {
                 for (int row = 0; row < VISIBLE_ROWS; ++row) {
@@ -631,7 +642,6 @@ int main(int argc, char* argv[]) {
                 }
             }
 
-            // Right Details Panel
             fillRect(renderer, 1200, 252, 640, 668, 19, 28, 46);
             strokeRect(renderer, 1200, 252, 640, 668, 2, 45, 58, 82);
             drawText(renderer, "GAME DETAILS", 1240, 290, 3, 56, 189, 248);
@@ -667,16 +677,17 @@ int main(int argc, char* argv[]) {
             drawText(renderer, "LIBRARY SCANNER", 120, 290, 3, 56, 189, 248);
 
             char buf[80];
+            snprintf(buf, sizeof(buf), "UNJAIL STATUS: %d (%s)", g_unjailStatus, (g_unjailStatus == 0) ? "OK" : "ERR");
+            drawText(renderer, buf, 120, 360, 3, (g_unjailStatus == 0) ? 52 : 248, (g_unjailStatus == 0) ? 211 : 113, (g_unjailStatus == 0) ? 153 : 113);
             snprintf(buf, sizeof(buf), "GAMES FOUND: %d", g_gameCount);
-            drawText(renderer, buf, 120, 360, 3, 52, 211, 153);
+            drawText(renderer, buf, 120, 420, 3, 52, 211, 153);
             snprintf(buf, sizeof(buf), "DIRECTORIES SCANNED: %d", g_scannedDirs);
-            drawText(renderer, buf, 120, 420, 3, 226, 232, 240);
+            drawText(renderer, buf, 120, 480, 3, 226, 232, 240);
             snprintf(buf, sizeof(buf), "PRIMARY PATH: %s", g_lastScanSource);
-            drawTextMax(renderer, buf, 120, 480, 2, 42, 226, 232, 240);
+            drawTextMax(renderer, buf, 120, 540, 2, 42, 226, 232, 240);
             snprintf(buf, sizeof(buf), "FAVORITES FILE: %s", FAV_FILE);
-            drawText(renderer, buf, 120, 535, 2, 148, 163, 184);
+            drawText(renderer, buf, 120, 595, 2, 148, 163, 184);
 
-            // Controller Live Readout
             fillRect(renderer, 980, 252, 860, 640, 19, 28, 46);
             strokeRect(renderer, 980, 252, 860, 640, 2, 45, 58, 82);
             drawText(renderer, "DUALSHOCK 4 LIVE STATE", 1020, 290, 3, 56, 189, 248);
@@ -695,7 +706,6 @@ int main(int argc, char* argv[]) {
             drawText(renderer, buf, 1020, 660, 3, 226, 232, 240);
         }
 
-        // Bottom Bar
         fillRect(renderer, 0, 995, SCREEN_W, 85, 13, 19, 34);
         fillRect(renderer, 0, 995, SCREEN_W, 2, 30, 41, 59);
         drawText(renderer, statusMsg, 80, 1028, 2, 52, 211, 153);
@@ -711,4 +721,3 @@ int main(int argc, char* argv[]) {
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 0;
-}
