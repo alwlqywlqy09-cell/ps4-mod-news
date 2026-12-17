@@ -11,6 +11,13 @@
 #include <unistd.h>
 #include <errno.h>
 
+#ifndef DT_DIR
+#define DT_DIR 4
+#endif
+#ifndef DT_REG
+#define DT_REG 8
+#endif
+
 #include <orbis/libkernel.h>
 #include <orbis/UserService.h>
 #include <orbis/Pad.h>
