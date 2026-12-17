@@ -7,14 +7,13 @@
 #include <string.h>
 #include <stdlib.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 extern "C" {
 #include "jailbreak.h"
 }
 
-// ============================================================
-// Constants & Data Structures
-// ============================================================
 static const int SCREEN_W = 1920;
 static const int SCREEN_H = 1080;
 static const int MAX_GAMES = 256;
@@ -45,9 +44,6 @@ static char g_lastScanSource[64] = "NONE";
 static int g_scannedDirs = 0;
 static int g_unjailStatus = -99;
 
-// ============================================================
-// Sandbox Escape via libjbc
-// ============================================================
 static int tryUnjail() {
     struct jbc_cred cr;
     if (jbc_get_cred(&cr) != 0) return -1;
@@ -60,9 +56,6 @@ static int tryUnjail() {
     return 0;
 }
 
-// ============================================================
-// 5x7 Crisp Bitmap Font
-// ============================================================
 static void getGlyph5x7(char c, uint8_t out[7]) {
     for (int i = 0; i < 7; ++i) out[i] = 0;
     if (c >= 'a' && c <= 'z') c = (char)(c - 32);
@@ -174,9 +167,6 @@ static void strokeRect(SDL_Renderer* r, int x, int y, int w, int h, int thicknes
     }
 }
 
-// ============================================================
-// Favorites Storage
-// ============================================================
 static void rebuildFavList() {
     g_favCount = 0;
     for (int i = 0; i < g_gameCount; ++i) {
@@ -217,9 +207,6 @@ static void saveFavorites() {
     fclose(f);
 }
 
-// ============================================================
-// Binary PS4 param.sfo Parser
-// ============================================================
 static uint32_t readU32LE(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -229,72 +216,64 @@ static uint16_t readU16LE(const uint8_t* p) {
 }
 
 static bool parseParamSfo(const char* path, GameEntry* entry) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
 
-    uint8_t buf[8192];
-    size_t sz = fread(buf, 1, sizeof(buf), f);
-    fclose(f);
+    static uint8_t buf[65536];
+    ssize_t sz = read(fd, buf, sizeof(buf));
+    close(fd);
 
     if (sz < 20) return false;
-    if (readU32LE(buf) != 0x46535000u) return false;
+    if (buf[0] != 0x00 || buf[1] != 'P' || buf[2] != 'S' || buf[3] != 'F') return false;
 
     uint32_t keyTableStart  = readU32LE(buf + 8);
     uint32_t dataTableStart = readU32LE(buf + 12);
     uint32_t entryCount     = readU32LE(buf + 16);
 
-    if (entryCount > 256 || keyTableStart >= sz || dataTableStart >= sz) return false;
+    if (entryCount > 256 || keyTableStart >= (uint32_t)sz || dataTableStart >= (uint32_t)sz) return false;
 
-    bool foundTitle = false;
+    bool foundAny = false;
     for (uint32_t i = 0; i < entryCount; ++i) {
         size_t off = 20 + (size_t)i * 16;
-        if (off + 16 > sz) break;
+        if (off + 16 > (size_t)sz) break;
 
         uint16_t keyOff  = readU16LE(buf + off);
-        uint16_t dataFmt = readU16LE(buf + off + 2);
         uint32_t dataLen = readU32LE(buf + off + 4);
         uint32_t dataOff = readU32LE(buf + off + 12);
 
-        if (keyTableStart + keyOff >= sz) continue;
-        if (dataTableStart + dataOff >= sz) continue;
+        if (keyTableStart + keyOff >= (uint32_t)sz) continue;
+        if (dataTableStart + dataOff >= (uint32_t)sz) continue;
 
         const char* key = (const char*)(buf + keyTableStart + keyOff);
-        if (dataFmt == 0x0204 || dataFmt == 0x0004) {
-            const char* val = (const char*)(buf + dataTableStart + dataOff);
-            size_t maxAvail = sz - (dataTableStart + dataOff);
-            size_t copyLen = (dataLen < maxAvail) ? dataLen : maxAvail;
+        const char* val = (const char*)(buf + dataTableStart + dataOff);
+        size_t maxAvail = (size_t)sz - (dataTableStart + dataOff);
+        size_t copyLen = (dataLen < maxAvail) ? dataLen : maxAvail;
 
-            if (strcmp(key, "TITLE") == 0 && copyLen > 0) {
-                size_t dst = 0;
-                for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->title) - 1; ++k) {
-                    char ch = val[k];
-                    if (ch == '\n' || ch == '\r') ch = ' ';
-                    if (ch >= 32 && ch <= 126) entry->title[dst++] = ch;
-                }
-                entry->title[dst] = '\0';
-                foundTitle = (dst > 0);
-            } else if (strcmp(key, "TITLE_ID") == 0 && copyLen > 0) {
-                size_t dst = 0;
-                for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->titleId) - 1; ++k) {
-                    entry->titleId[dst++] = val[k];
-                }
-                entry->titleId[dst] = '\0';
-            } else if (strcmp(key, "APP_VER") == 0 && copyLen > 0) {
-                size_t dst = 0;
-                for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->version) - 1; ++k) {
-                    entry->version[dst++] = val[k];
-                }
-                entry->version[dst] = '\0';
-            } else if (strcmp(key, "CATEGORY") == 0 && copyLen > 0) {
-                size_t dst = 0;
-                for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->category) - 1; ++k) {
-                    entry->category[dst++] = val[k];
-                }
-                entry->category[dst] = '\0';
+        if (strcmp(key, "TITLE") == 0 && copyLen > 0) {
+            size_t dst = 0;
+            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->title) - 1; ++k) {
+                char ch = val[k];
+                if (ch == '\n' || ch == '\r') ch = ' ';
+                if (ch >= 32 && ch <= 126) entry->title[dst++] = ch;
             }
+            entry->title[dst] = '\0';
+            if (dst > 0) foundAny = true;
+        } else if (strcmp(key, "TITLE_ID") == 0 && copyLen > 0) {
+            size_t dst = 0;
+            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->titleId) - 1; ++k) {
+                if (val[k] >= 32 && val[k] <= 126) entry->titleId[dst++] = val[k];
+            }
+            entry->titleId[dst] = '\0';
+            if (dst > 0) foundAny = true;
+        } else if (strcmp(key, "APP_VER") == 0 && copyLen > 0) {
+            size_t dst = 0;
+            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->version) - 1; ++k) {
+                if (val[k] >= 32 && val[k] <= 126) entry->version[dst++] = val[k];
+            }
+            entry->version[dst] = '\0';
         }
     }
-    return foundTitle;
+    return foundAny;
 }
 
 static bool hasTitleId(const char* id) {
@@ -302,6 +281,16 @@ static bool hasTitleId(const char* id) {
         if (strcmp(g_games[i].titleId, id) == 0) return true;
     }
     return false;
+}
+
+static bool isLikelyTitleId(const char* name) {
+    if (strlen(name) != 9) return false;
+    return (strncmp(name, "CUSA", 4) == 0 ||
+            strncmp(name, "BREW", 4) == 0 ||
+            strncmp(name, "PPSA", 4) == 0 ||
+            strncmp(name, "NPXS", 4) == 0 ||
+            strncmp(name, "SLUS", 4) == 0 ||
+            strncmp(name, "SLES", 4) == 0);
 }
 
 static void scanDirectory(const char* basePath, bool hasSceSys) {
@@ -321,13 +310,6 @@ static void scanDirectory(const char* basePath, bool hasSceSys) {
         g_scannedDirs++;
         if (hasTitleId(name)) continue;
 
-        char sfoPath[256];
-        if (hasSceSys) {
-            snprintf(sfoPath, sizeof(sfoPath), "%s/%s/sce_sys/param.sfo", basePath, name);
-        } else {
-            snprintf(sfoPath, sizeof(sfoPath), "%s/%s/param.sfo", basePath, name);
-        }
-
         GameEntry e;
         memset(&e, 0, sizeof(e));
         snprintf(e.titleId, sizeof(e.titleId), "%s", name);
@@ -337,7 +319,21 @@ static void scanDirectory(const char* basePath, bool hasSceSys) {
         snprintf(e.sourcePath, sizeof(e.sourcePath), "%s", basePath);
         e.favorite = false;
 
-        if (parseParamSfo(sfoPath, &e)) {
+        char sfoPath[256];
+        bool ok = false;
+        if (hasSceSys) {
+            snprintf(sfoPath, sizeof(sfoPath), "%s/%s/sce_sys/param.sfo", basePath, name);
+            ok = parseParamSfo(sfoPath, &e);
+        } else {
+            snprintf(sfoPath, sizeof(sfoPath), "%s/%s/param.sfo", basePath, name);
+            ok = parseParamSfo(sfoPath, &e);
+            if (!ok) {
+                snprintf(sfoPath, sizeof(sfoPath), "%s/%s/sce_sys/param.sfo", basePath, name);
+                ok = parseParamSfo(sfoPath, &e);
+            }
+        }
+
+        if (ok || isLikelyTitleId(name)) {
             if (!hasTitleId(e.titleId)) {
                 g_games[g_gameCount++] = e;
             }
@@ -375,17 +371,12 @@ static void scanInstalledGames() {
     rebuildFavList();
 }
 
-// ============================================================
-// Main Application
-// ============================================================
 int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
 
-    // 1. Escape PS4 sandbox so we can read /user/appmeta & /user/app
     g_unjailStatus = tryUnjail();
 
-    // 2. Initialize native PS4 User Service & Pad
     sceUserServiceInitialize(NULL);
     int32_t userId = 0;
     sceUserServiceGetInitialUser(&userId);
@@ -424,7 +415,6 @@ int main(int argc, char* argv[]) {
         scePadSetLightBar(padHandle, &col);
     }
 
-    // 3. Scan real installed games
     scanInstalledGames();
 
     Screen screen = SCR_HOME;
@@ -541,9 +531,6 @@ int main(int argc, char* argv[]) {
             snprintf(statusMsg, sizeof(statusMsg), "READY");
         }
 
-        // ============================================================
-        // Render Frame
-        // ============================================================
         fillRect(renderer, 0, 0, SCREEN_W, SCREEN_H, 10, 15, 28);
         fillRect(renderer, 0, 0, SCREEN_W, 6, 56, 189, 248);
 
@@ -722,4 +709,3 @@ int main(int argc, char* argv[]) {
     SDL_Quit();
     return 0;
 }
- 
