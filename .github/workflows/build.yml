@@ -15,7 +15,7 @@ jobs:
       - name: Install LLVM 18 and build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 make curl build-essential
+          sudo apt-get install -y clang-18 lld-18 make curl git build-essential
           mkdir -p "$HOME/bin"
           ln -sf /usr/bin/clang-18 "$HOME/bin/clang"
           ln -sf /usr/bin/clang++-18 "$HOME/bin/clang++"
@@ -29,6 +29,11 @@ jobs:
           sudo tar -xzf toolchain.tar.gz -C /opt/openorbis
           rm toolchain.tar.gz
           echo "OO_PS4_TOOLCHAIN=/opt/openorbis/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+
+      - name: Clone ps4-libjbc (Sandbox Escape)
+        run: |
+          rm -rf libjbc
+          git clone https://github.com/sleirsgoevy/ps4-libjbc.git libjbc
 
       - name: Fix folder structure and copy modules
         run: |
