@@ -1666,7 +1666,8 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         }
     }
 
-    int tpl = ((HttpCreateTplFn)sTpl)(s_httpCtx, "NEXORA-PS4/1.2", 2, 0);
+    // ORBIS_HTTP_VERSION_1_1 = 1 (0 = HTTP/1.0)
+    int tpl = ((HttpCreateTplFn)sTpl)(s_httpCtx, "Mozilla/5.0 (PlayStation 4)", 1, 0);
     if (tpl < 0) {
         if (outStage) *outStage = "sceHttpCreateTemplate";
         g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TEMPLATE ERR");
@@ -1680,13 +1681,17 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
     if (sRedir) ((HttpSetAutoRedirFn)sRedir)(tpl, 1);
     if (sDisSsl) ((HttpsDisableOptFn)sDisSsl)(tpl, 0x3F);
     if (sSslCb) ((HttpsSetSslCbFn)sSslCb)(tpl, nexoraAllowSslCb, nullptr);
-    int conn = ((HttpCreateConnFn)sConn)(tpl, url, 1);
+
+    int conn = ((HttpCreateConnFn)sConn)(tpl, url, 0);
     if (conn < 0) {
         if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
         if (outStage) *outStage = "sceHttpCreateConnectionWithURL";
         g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "CONNECT ERR");
         return conn;
     }
+    if (sDisSsl) ((HttpsDisableOptFn)sDisSsl)(conn, 0x3F);
+    if (sSslCb) ((HttpsSetSslCbFn)sSslCb)(conn, nexoraAllowSslCb, nullptr);
+
     // method 0 = ORBIS_METHOD_GET
     int req = ((HttpCreateReqFn)sReq)(conn, 0, url, 0);
     if (req < 0) {
@@ -1696,6 +1701,8 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "REQUEST ERR");
         return req;
     }
+    if (sDisSsl) ((HttpsDisableOptFn)sDisSsl)(req, 0x3F);
+    if (sSslCb) ((HttpsSetSslCbFn)sSslCb)(req, nexoraAllowSslCb, nullptr);
 
     snprintf(g_dlStage, sizeof(g_dlStage), "CONNECTING...");
     int sret = ((HttpSendReqFn)sSend)(req, nullptr, 0);
@@ -1825,10 +1832,11 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
 
     bool isPkg = isPkgFileName(fname);
     mkdirRecursive(isPkg ? NEXORA_PKGS_DIR : WEB_UPLOAD_DIR);
-    char destPath[512];
+    char destPath[512], partPath[528];
     snprintf(destPath, sizeof(destPath), "%s/%s", isPkg ? NEXORA_PKGS_DIR : WEB_UPLOAD_DIR, fname);
+    snprintf(partPath, sizeof(partPath), "%s.part", destPath);
 
-    int outFd = open(destPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    int outFd = open(partPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (outFd < 0) {
         char err[160];
         int el = snprintf(err, sizeof(err), "{\"ok\":false,\"error\":\"open failed errno=%d\"}", errno);
@@ -1836,41 +1844,67 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
         return;
     }
 
+    // 1 MB RAM write coalescing buffer: cuts disk write syscalls ~50x for faster Wi-Fi transfers
+    static char wrBuf[1024 * 1024];
+    size_t wrPos = 0;
     int64_t written = 0;
+    int writeErr = 0;
+
+    auto flushBuf = [&]() -> bool {
+        if (wrPos == 0) return true;
+        size_t off = 0;
+        while (off < wrPos) {
+            ssize_t w = write(outFd, wrBuf + off, wrPos - off);
+            if (w <= 0) { writeErr = errno; return false; }
+            off += (size_t)w;
+        }
+        wrPos = 0;
+        return true;
+    };
+
     if (bodyStart) {
         ssize_t already = hdrRead - (bodyStart - reqHdr);
         if (already > 0) {
-            write(outFd, bodyStart, (size_t)already);
+            size_t copyN = (size_t)already;
+            if (copyN > sizeof(wrBuf)) {
+                write(outFd, bodyStart, copyN);
+            } else {
+                memcpy(wrBuf, bodyStart, copyN);
+                wrPos = copyN;
+            }
             written += already;
         }
     }
 
-    // 256 KB streaming buffer with 64-bit counter (supports files up to 200 GB+)
-    static char chunk[262144];
     int zeroRetries = 0;
-    int writeErr = 0;
     while (contentLen < 0 || written < contentLen) {
-        size_t toRead = sizeof(chunk);
+        size_t space = sizeof(wrBuf) - wrPos;
+        if (space == 0) {
+            if (!flushBuf()) break;
+            space = sizeof(wrBuf);
+        }
         if (contentLen >= 0) {
             int64_t remain = contentLen - written;
             if (remain <= 0) break;
-            if ((int64_t)toRead > remain) toRead = (size_t)remain;
+            if ((int64_t)space > remain) space = (size_t)remain;
         }
-        ssize_t n = recv(cfd, chunk, toRead, 0);
+        ssize_t n = recv(cfd, wrBuf + wrPos, space, 0);
         if (n > 0) {
-            ssize_t w = write(outFd, chunk, (size_t)n);
-            if (w != n) { writeErr = errno; break; }
+            wrPos += (size_t)n;
             written += n;
             zeroRetries = 0;
+            if (wrPos >= sizeof(wrBuf) && !flushBuf()) break;
         } else if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
             if (++zeroRetries > 120) break;
-            SDL_Delay(5);
+            SDL_Delay(2);
         } else {
             break;
         }
     }
+    if (writeErr == 0) flushBuf();
     if (writeErr != 0) {
         close(outFd);
+        unlink(partPath);
         char err[160];
         int el = snprintf(err, sizeof(err), "{\"ok\":false,\"error\":\"write failed errno=%d (disk full?)\"}", writeErr);
         sendHttpResponse(cfd, "507 Insufficient Storage", "application/json", err, (size_t)el);
@@ -1879,13 +1913,20 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
     fsync(outFd);
     close(outFd);
 
-    char msg[160];
-    snprintf(msg, sizeof(msg), "WEB UPLOAD: %s (%.1f MB)", fname, (double)written / (1024.0 * 1024.0));
-    setToast(msg, false, 4500);
-    snprintf(g_webLastEvent, sizeof(g_webLastEvent), "UPLOADED %s", fname);
+    bool ok = (written > 0) && (contentLen <= 0 || written == contentLen);
+    if (ok) {
+        unlink(destPath);
+        rename(partPath, destPath);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "WEB UPLOAD: %s (%.1f MB)", fname, (double)written / (1024.0 * 1024.0));
+        setToast(msg, false, 4500);
+        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "UPLOADED %s", fname);
+    } else {
+        unlink(partPath);
+        setToast("UPLOAD INCOMPLETE - REMOVED .PART", true, 4500);
+    }
 
     char resp[360];
-    bool ok = (written > 0) && (contentLen <= 0 || written == contentLen);
     int rlen = snprintf(resp, sizeof(resp), "{\"ok\":%s,\"path\":\"%s\",\"bytes\":%lld,\"expected\":%lld}",
         ok ? "true" : "false", destPath, (long long)written, (long long)contentLen);
     sendHttpResponse(cfd, ok ? "200 OK" : "400 Bad Request", "application/json", resp, (size_t)rlen);
@@ -1904,7 +1945,7 @@ static void pollWebServer() {
     struct timeval tv;
     tv.tv_sec = 120; tv.tv_usec = 0;
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    int rcvBuf = 512 * 1024;
+    int rcvBuf = 2 * 1024 * 1024;
     setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
     static char req[16384];
@@ -2047,7 +2088,7 @@ static void pollWebServer() {
             ".item .meta{font-size:11px;color:var(--mut)}.badge{font-size:10px;padding:2px 6px;border-radius:6px;background:#172d50;color:var(--acc)}"
             "#toast{position:sticky;top:8px;z-index:9;display:none;background:#132642;border:1px solid var(--warn);color:var(--warn);padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:10px}"
             "</style></head><body>"
-            "<div class=hdr><div class=brand>NEXORA WEB STUDIO</div><div class=ver>v01.02</div></div>"
+            "<div class=hdr><div class=brand>NEXORA WEB STUDIO</div><div><button id=langBtn style=\"flex:0;padding:4px 9px;font-size:11px;margin-inline-end:6px\" onclick=toggleLang()>AR/EN</button><span class=ver>v01.02</span></div></div>"
             "<div id=toast></div>"
 
             "<div class=card><h2>Live Console Monitor</h2><div class=grid>"
@@ -2087,6 +2128,11 @@ static void pollWebServer() {
             "<div id=saves class=meta>Loading...</div></div>"
 
             "<script>"
+            "let LANG=(navigator.language||'en').toLowerCase().startsWith('ar')?'ar':'en';"
+            "const TR={ar:{h:['مراقبة الجهاز الحية','تحميل رابط PKG مباشر','رفع ملف إلى PS4 (سرعة عالية)','التحكم بالمروحة (/dev/icc_fan)','مثبّت PKG (/data/NEXORA/pkgs)','نسخ التخزينات الاحتياطية'],dl:'تحميل وتثبيت على PS4',up:'رفع إلى PS4',rf:'تحديث القائمة',rs:'تحديث التخزينات'},en:{h:['Live Console Monitor','Direct PKG URL Download','Upload File to PS4 (Fast 1MB Buf)','Fan Control (/dev/icc_fan)','PKG Installer (/data & /mnt/usb0)','Save Backups'],dl:'DOWNLOAD & INSTALL TO PS4',up:'UPLOAD (200GB OK · /data/NEXORA/)',rf:'REFRESH PKG LIST',rs:'REFRESH SAVES'}};"
+            "function applyLang(){const ar=LANG==='ar';document.documentElement.dir=ar?'rtl':'ltr';document.documentElement.lang=LANG;const t=TR[LANG];const hs=document.querySelectorAll('h2');hs.forEach((e,i)=>{if(t.h[i])e.textContent=t.h[i]});const bdl=document.querySelector('button[onclick=\"dl()\"]');if(bdl)bdl.textContent=t.dl;const bup=document.querySelector('button[onclick=\"up()\"]');if(bup)bup.textContent=t.up;const brf=document.querySelector('button[onclick=\"loadPkgs()\"]');if(brf)brf.textContent=t.rf;const brs=document.querySelector('button[onclick=\"loadSaves()\"]');if(brs)brs.textContent=t.rs;document.getElementById('langBtn').textContent=ar?'EN':'عربي';}"
+            "function toggleLang(){LANG=LANG==='ar'?'en':'ar';applyLang();}"
+            "applyLang();"
             "function toast(m,err){const e=document.getElementById('toast');e.style.display='block';e.style.borderColor=err?'#ff5c77':'#3ff0a5';e.style.color=err?'#ff5c77':'#3ff0a5';e.textContent=m;}"
             "async function stat(){try{const d=await (await fetch('/api/status')).json();"
             "document.getElementById('v_fw').textContent=d.fw;"
