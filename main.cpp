@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #ifndef DT_DIR
 #define DT_DIR 4
@@ -32,7 +35,7 @@ extern "C" {
 #undef pid_t
 }
 
-static const char* APP_VERSION_STR = "v01.01";
+static const char* APP_VERSION_STR = "v01.02";
 static const int SCREEN_W = 1920;
 static const int SCREEN_H = 1080;
 static const int MAX_GAMES = 256;
@@ -140,9 +143,21 @@ static int g_sfoOkCount = 0;
 static int g_iconsFoundCount = 0;
 static char g_primaryPath[64] = "NONE";
 
-// Config (Theme + Last Played)
+// Config (Theme + Last Played + Fan Threshold)
 static int g_themeIdx = 0;
 static char g_lastPlayedId[16] = "";
+static int g_fanTargetC = 79;          // Safe range 60..80 (79 = PS4 default)
+static int g_fanLastRet = -999;        // 0 = applied OK
+static bool g_fanSupported = false;
+static const int FAN_PRESETS[5] = {60, 65, 70, 75, 79};
+
+// Embedded Web Control Panel (http://<PS4_IP>:8080)
+static const int WEB_PORT = 8080;
+static int g_webListenFd = -1;
+static bool g_webRunning = false;
+static char g_ps4IpStr[32] = "0.0.0.0";
+static char g_webLastEvent[96] = "READY";
+static const char* WEB_UPLOAD_DIR = "/data/nexora_uploads";
 
 // System info cache
 static int g_cpuTempC = -1, g_socTempC = -1;
@@ -343,6 +358,9 @@ static void loadConfig() {
             if (t >= 0 && t < 4) g_themeIdx = t;
         } else if (strncmp(line, "LAST=", 5) == 0) {
             snprintf(g_lastPlayedId, sizeof(g_lastPlayedId), "%s", line + 5);
+        } else if (strncmp(line, "FAN=", 4) == 0) {
+            int ft = atoi(line + 4);
+            if (ft >= 60 && ft <= 80) g_fanTargetC = ft;
         }
         line = strtok(nullptr, "\r\n");
     }
@@ -350,7 +368,7 @@ static void loadConfig() {
 
 static void saveConfig() {
     char buf[160];
-    int len = snprintf(buf, sizeof(buf), "THEME=%d\nLAST=%s\n", g_themeIdx, g_lastPlayedId);
+    int len = snprintf(buf, sizeof(buf), "THEME=%d\nLAST=%s\nFAN=%d\n", g_themeIdx, g_lastPlayedId, g_fanTargetC);
     int fd = open(CONFIG_FILE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return;
     if (len > 0) write(fd, buf, (size_t)len);
@@ -1230,17 +1248,116 @@ static void openFilePickerForGame(int gameIdx, PickerTarget target, AppScreen re
     loadDirFiltered(dirExists("/mnt/usb0") ? "/mnt/usb0" : "/data", false, g_pickerDir, g_pickerItems, &g_pickerCount, &g_pickerIndex, &g_pickerScroll);
 }
 
-static void installPkgFile(const char* pkgPath) {
+
+// ---------------------------------------------------------------------------
+// REAL Fan Threshold Control (/dev/icc_fan, ioctl 0xC01C8F07)
+// Verified safe range: 60..80 C (79 C = PS4 Pro/default threshold)
+// ---------------------------------------------------------------------------
+static inline int orbisIoctl(int fd, unsigned long req, void* arg) {
+    int64_t ret = -1;
+    uint64_t sysNum = 54; // FreeBSD/Orbis SYS_ioctl
+    uint8_t carry = 0;
+    asm volatile(
+        "syscall\n"
+        "setc %1\n"
+        : "=a"(ret), "=q"(carry)
+        : "0"(sysNum), "D"((int64_t)fd), "S"(req), "d"(arg)
+        : "rcx", "r11", "memory"
+    );
+    return carry ? -((int)ret) : (int)ret;
+}
+
+static bool applyFanThreshold(int tempC, bool showToastMsg) {
+    if (tempC < 60) tempC = 60;
+    if (tempC > 80) tempC = 80;
+    int fd = open("/dev/icc_fan", O_RDONLY, 0);
+    if (fd < 0) fd = open("/dev/icc_fan", O_RDWR, 0);
+    if (fd < 0) {
+        g_fanLastRet = -errno;
+        g_fanSupported = false;
+        if (showToastMsg) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "FAN ERR: /dev/icc_fan OPEN FAILED (%d)", errno);
+            setToast(msg, true, 4500);
+        }
+        return false;
+    }
+    uint8_t data[10];
+    memset(data, 0, sizeof(data));
+    data[5] = (uint8_t)tempC;
+    data[9] = 0x08;
+    int ret = orbisIoctl(fd, 0xC01C8F07UL, data);
+    close(fd);
+    g_fanLastRet = ret;
+    if (ret == 0) {
+        g_fanSupported = true;
+        g_fanTargetC = tempC;
+        saveConfig();
+        if (showToastMsg) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "FAN THRESHOLD SET TO %d C (SAVED)", tempC);
+            setToast(msg, false, 3500);
+        }
+        return true;
+    } else {
+        if (showToastMsg) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "FAN IOCTL FAILED: 0X%08X", (unsigned int)ret);
+            setToast(msg, true, 4500);
+        }
+        return false;
+    }
+}
+
+static void cycleFanPreset(int dir) {
+    int cur = 4;
+    for (int i = 0; i < 5; i++) {
+        if (FAN_PRESETS[i] == g_fanTargetC) { cur = i; break; }
+    }
+    cur = (cur + dir + 5) % 5;
+    applyFanThreshold(FAN_PRESETS[cur], true);
+}
+
+static int installPkgFile(const char* pkgPath) {
+    if (!pkgPath || !pkgPath[0]) return -1;
+
+    // Temporarily elevate ucred auth_id to ShellCore (0x3800000000000010) per Flatz method
+    struct jbc_cred origCred, elevCred;
+    bool haveCred = (jbc_get_cred(&origCred) == 0);
+    if (haveCred) {
+        elevCred = origCred;
+        elevCred.uid = 0;
+        elevCred.ruid = 0;
+        elevCred.svuid = 0;
+        elevCred.rgid = 0;
+        elevCred.svgid = 0;
+        elevCred.prison = jbc_get_prison0();
+        elevCred.rdir = jbc_get_rootvnode();
+        elevCred.cdir = elevCred.rdir;
+        elevCred.jdir = 0;
+        elevCred.sceProcType = 0x3800000000000010ULL; // ShellCore auth_id
+        elevCred.sonyCred    = 0xFFFFFFFFFFFFFFFFULL;
+        elevCred.sceProcCap  = 0xFFFFFFFFFFFFFFFFULL;
+        jbc_set_cred(&elevCred);
+    }
+
     int mod = sceKernelLoadStartModule("/system/common/lib/libSceAppInstUtil.sprx", 0, nullptr, 0, nullptr, nullptr);
     if (mod < 0) mod = sceKernelLoadStartModule("libSceAppInstUtil.sprx", 0, nullptr, 0, nullptr, nullptr);
     if (mod < 0) {
+        if (haveCred) jbc_set_cred(&origCred);
         char msg[160]; snprintf(msg, sizeof(msg), "APPINSTUTIL LOAD ERR: 0X%08X", (unsigned int)mod);
-        setToast(msg, true, 6000); return;
+        setToast(msg, true, 6000);
+        return mod;
     }
+
     void *symInit = nullptr, *symInstall = nullptr;
     sceKernelDlsym(mod, "sceAppInstUtilInitialize", &symInit);
     sceKernelDlsym(mod, "sceAppInstUtilAppInstallPkg", &symInstall);
-    if (!symInstall) { setToast("ERR: sceAppInstUtilAppInstallPkg NOT FOUND", true, 6000); return; }
+    if (!symInstall) {
+        if (haveCred) jbc_set_cred(&origCred);
+        setToast("ERR: sceAppInstUtilAppInstallPkg NOT FOUND", true, 6000);
+        return -2;
+    }
 
     int initRet = 0;
     if (symInit) initRet = ((AppInstInitFn)symInit)();
@@ -1253,17 +1370,356 @@ static void installPkgFile(const char* pkgPath) {
         ret = ((AppInstPkgFn)symInstall)(realPath, nullptr);
     }
 
+    if (haveCred) jbc_set_cred(&origCred);
+
     char msg[200];
     if (ret == 0) {
         snprintf(msg, sizeof(msg), "INSTALL STARTED: CHECK PS4 NOTIFICATIONS");
         setToast(msg, false, 6000);
+        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "INSTALL OK: %s", pkgPath);
     } else if (initRet != 0) {
         snprintf(msg, sizeof(msg), "PKG FAIL 0X%08X (INIT 0X%08X)", (unsigned int)ret, (unsigned int)initRet);
         setToast(msg, true, 8000);
+        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "PKG FAIL 0X%08X (INIT 0X%08X)", (unsigned int)ret, (unsigned int)initRet);
     } else {
         snprintf(msg, sizeof(msg), "PKG INSTALL FAILED: 0X%08X", (unsigned int)ret);
         setToast(msg, true, 8000);
+        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "PKG FAIL 0X%08X", (unsigned int)ret);
     }
+    return ret;
+}
+
+// ---------------------------------------------------------------------------
+// REAL Embedded Android Web Control Panel (http://<PS4_IP>:8080)
+// Non-blocking POSIX TCP server polled cleanly inside main() loop
+// ---------------------------------------------------------------------------
+typedef int (*NetCtlInitFn)(void);
+typedef int (*NetCtlGetInfoFn)(int code, void* info);
+
+static void refreshPs4IpAddress() {
+    int mod = sceKernelLoadStartModule("/system/common/lib/libSceNetCtl.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (mod < 0) mod = sceKernelLoadStartModule("libSceNetCtl.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (mod < 0) return;
+    void *symInit = nullptr, *symInfo = nullptr;
+    sceKernelDlsym(mod, "sceNetCtlInit", &symInit);
+    sceKernelDlsym(mod, "sceNetCtlGetInfo", &symInfo);
+    if (symInit) ((NetCtlInitFn)symInit)();
+    if (symInfo) {
+        char infoBuf[64];
+        memset(infoBuf, 0, sizeof(infoBuf));
+        // 14 = SCE_NET_CTL_INFO_IP_ADDRESS
+        if (((NetCtlGetInfoFn)symInfo)(14, infoBuf) == 0 && infoBuf[0] != '\0') {
+            snprintf(g_ps4IpStr, sizeof(g_ps4IpStr), "%s", infoBuf);
+        }
+    }
+}
+
+static void stopWebServer() {
+    if (g_webListenFd >= 0) {
+        close(g_webListenFd);
+        g_webListenFd = -1;
+    }
+    g_webRunning = false;
+    snprintf(g_webLastEvent, sizeof(g_webLastEvent), "STOPPED");
+}
+
+static bool startWebServer() {
+    stopWebServer();
+    refreshPs4IpAddress();
+    mkdirRecursive(WEB_UPLOAD_DIR);
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "SOCKET ERR %d", errno);
+        return false;
+    }
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((uint16_t)WEB_PORT);
+
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "BIND ERR %d", errno);
+        close(fd);
+        return false;
+    }
+    if (listen(fd, 4) < 0) {
+        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "LISTEN ERR %d", errno);
+        close(fd);
+        return false;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    g_webListenFd = fd;
+    g_webRunning = true;
+    snprintf(g_webLastEvent, sizeof(g_webLastEvent), "RUNNING");
+    return true;
+}
+
+static void urlDecode(char* dst, size_t dstSz, const char* src) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < dstSz; i++) {
+        if (src[i] == '%' && src[i + 1] && src[i + 2]) {
+            char hx[3] = {src[i + 1], src[i + 2], '\0'};
+            dst[j++] = (char)strtol(hx, nullptr, 16);
+            i += 2;
+        } else if (src[i] == '+') {
+            dst[j++] = ' ';
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    dst[j] = '\0';
+}
+
+static void sanitizeUploadName(char* name) {
+    // Strip any path separators to keep uploads strictly inside /data
+    const char* base = strrchr(name, '/');
+    const char* base2 = strrchr(name, '\\');
+    const char* start = name;
+    if (base && base + 1 > start) start = base + 1;
+    if (base2 && base2 + 1 > start) start = base2 + 1;
+    if (start != name) memmove(name, start, strlen(start) + 1);
+    for (size_t i = 0; name[i]; i++) {
+        char c = name[i];
+        if (!(isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-' || c == ' ')) name[i] = '_';
+    }
+    if (!name[0]) strcpy(name, "upload.bin");
+}
+
+static bool getQueryParam(const char* query, const char* key, char* out, size_t outSz) {
+    size_t klen = strlen(key);
+    const char* p = query;
+    while (p && *p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char* val = p + klen + 1;
+            const char* amp = strchr(val, '&');
+            size_t len = amp ? (size_t)(amp - val) : strlen(val);
+            if (len >= outSz) len = outSz - 1;
+            char raw[512];
+            if (len >= sizeof(raw)) len = sizeof(raw) - 1;
+            memcpy(raw, val, len);
+            raw[len] = '\0';
+            urlDecode(out, outSz, raw);
+            return true;
+        }
+        p = strchr(p, '&');
+        if (p) p++;
+    }
+    return false;
+}
+
+static void sendAll(int fd, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+}
+
+static void sendHttpResponse(int fd, const char* status, const char* contentType, const char* body, size_t bodyLen) {
+    char hdr[384];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        status, contentType, bodyLen);
+    if (hlen > 0) sendAll(fd, hdr, (size_t)hlen);
+    if (body && bodyLen > 0) sendAll(fd, body, bodyLen);
+}
+
+static void appendPkgJsonDir(const char* dirPath, char* out, size_t outSz, size_t* pos, bool* first) {
+    DIR* d = opendir(dirPath);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        if (!isPkgFileName(ent->d_name)) continue;
+        char full[512];
+        snprintf(full, sizeof(full), "%s/%s", dirPath, ent->d_name);
+        uint64_t sz = getFileSizeLseek(full);
+        int n = snprintf(out + *pos, outSz - *pos, "%s{\"name\":\"%s\",\"path\":\"%s\",\"mb\":%.1f}",
+            *first ? "" : ",", ent->d_name, full, (double)sz / (1024.0 * 1024.0));
+        if (n > 0 && *pos + (size_t)n < outSz - 8) { *pos += (size_t)n; *first = false; }
+    }
+    closedir(d);
+}
+
+static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const char* bodyStart, const char* filenameRaw) {
+    char fname[256];
+    snprintf(fname, sizeof(fname), "%s", filenameRaw);
+    sanitizeUploadName(fname);
+
+    // Parse Content-Length
+    int64_t contentLen = 0;
+    const char* cl = strstr(reqHdr, "Content-Length:");
+    if (!cl) cl = strstr(reqHdr, "content-length:");
+    if (cl) contentLen = strtoll(cl + 15, nullptr, 10);
+
+    bool isPkg = isPkgFileName(fname);
+    if (!isPkg) mkdirRecursive(WEB_UPLOAD_DIR);
+    char destPath[512];
+    snprintf(destPath, sizeof(destPath), "%s/%s", isPkg ? "/data" : WEB_UPLOAD_DIR, fname);
+
+    int outFd = open(destPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (outFd < 0) {
+        const char* err = "{\"ok\":false,\"error\":\"cannot create file\"}";
+        sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
+        return;
+    }
+
+    int64_t written = 0;
+    if (bodyStart) {
+        ssize_t already = hdrRead - (bodyStart - reqHdr);
+        if (already > 0) {
+            write(outFd, bodyStart, (size_t)already);
+            written += already;
+        }
+    }
+
+    // Read remaining bytes (temporarily blocking with small loop limit)
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+    char chunk[16384];
+    while (contentLen == 0 || written < contentLen) {
+        ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
+        if (n <= 0) break;
+        write(outFd, chunk, (size_t)n);
+        written += n;
+    }
+    fsync(outFd);
+    close(outFd);
+
+    char msg[160];
+    snprintf(msg, sizeof(msg), "WEB UPLOAD: %s (%.1f MB)", fname, (double)written / (1024.0 * 1024.0));
+    setToast(msg, false, 4500);
+    snprintf(g_webLastEvent, sizeof(g_webLastEvent), "UPLOADED %s", fname);
+
+    char resp[320];
+    int rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"path\":\"%s\",\"bytes\":%lld}", destPath, (long long)written);
+    sendHttpResponse(cfd, "200 OK", "application/json", resp, (size_t)rlen);
+}
+
+static void pollWebServer() {
+    if (!g_webRunning || g_webListenFd < 0) return;
+    struct sockaddr_in cli;
+    socklen_t clen = sizeof(cli);
+    int cfd = accept(g_webListenFd, (struct sockaddr*)&cli, &clen);
+    if (cfd < 0) return;
+
+    char req[8192];
+    memset(req, 0, sizeof(req));
+    ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
+    if (n <= 0) { close(cfd); return; }
+
+    char method[12] = "", fullUrl[512] = "";
+    sscanf(req, "%11s %511s", method, fullUrl);
+
+    char path[256] = "", query[256] = "";
+    const char* qmark = strchr(fullUrl, '?');
+    if (qmark) {
+        size_t plen = (size_t)(qmark - fullUrl);
+        if (plen >= sizeof(path)) plen = sizeof(path) - 1;
+        memcpy(path, fullUrl, plen);
+        path[plen] = '\0';
+        snprintf(query, sizeof(query), "%s", qmark + 1);
+    } else {
+        snprintf(path, sizeof(path), "%s", fullUrl);
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/upload") == 0) {
+        char fname[256] = "upload.bin";
+        getQueryParam(query, "name", fname, sizeof(fname));
+        const char* bodyStart = strstr(req, "\r\n\r\n");
+        if (bodyStart) bodyStart += 4;
+        handleWebUpload(cfd, req, n, bodyStart, fname);
+    } else if (strcmp(path, "/api/status") == 0) {
+        refreshSystemStats(false);
+        char json[640];
+        int jlen = snprintf(json, sizeof(json),
+            "{\"ver\":\"%s\",\"fw\":\"%s\",\"cpu\":%d,\"soc\":%d,\"fan\":%d,\"hdd_free\":%llu,\"hdd_total\":%llu,\"usb_free\":%llu,\"usb_total\":%llu,\"games\":%d,\"ip\":\"%s\",\"last\":\"%s\"}",
+            APP_VERSION_STR, g_fwVersion, g_cpuTempC, g_socTempC, g_fanTargetC,
+            (unsigned long long)g_hddFreeGB, (unsigned long long)g_hddTotalGB,
+            (unsigned long long)g_usbFreeGB, (unsigned long long)g_usbTotalGB,
+            g_gameCount, g_ps4IpStr, g_webLastEvent);
+        sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jlen);
+    } else if (strcmp(path, "/api/fan") == 0) {
+        char tbuf[16] = "";
+        int tempC = 79;
+        if (getQueryParam(query, "temp", tbuf, sizeof(tbuf))) tempC = atoi(tbuf);
+        bool ok = applyFanThreshold(tempC, true);
+        char json[160];
+        int jlen = snprintf(json, sizeof(json), "{\"ok\":%s,\"fan\":%d,\"ret\":%d}", ok ? "true" : "false", g_fanTargetC, g_fanLastRet);
+        sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jlen);
+    } else if (strcmp(path, "/api/pkgs") == 0) {
+        static char json[8192];
+        size_t pos = 0; bool first = true;
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
+        appendPkgJsonDir("/data", json, sizeof(json), &pos, &first);
+        appendPkgJsonDir("/mnt/usb0", json, sizeof(json), &pos, &first);
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
+        sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+    } else if (strcmp(path, "/api/install") == 0) {
+        char pkgPath[512] = "";
+        if (getQueryParam(query, "path", pkgPath, sizeof(pkgPath)) && pkgPath[0] == '/') {
+            int ret = installPkgFile(pkgPath);
+            char json[200];
+            int jlen = snprintf(json, sizeof(json), "{\"ok\":%s,\"ret\":%d,\"hex\":\"0x%08X\"}", ret == 0 ? "true" : "false", ret, (unsigned int)ret);
+            sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jlen);
+        } else {
+            const char* err = "{\"ok\":false,\"error\":\"missing path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        }
+    } else {
+        static const char* html =
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>NEXORA Web Studio</title>"
+            "<style>body{background:#0b1220;color:#e8f1ff;font-family:system-ui,sans-serif;margin:0;padding:14px}"
+            ".card{background:#121e33;border:1px solid #2b4570;border-radius:12px;padding:14px;margin-bottom:12px}"
+            "h1{color:#38d6ff;font-size:20px;margin:0 0 8px}h2{font-size:15px;color:#7cf5b9;margin:0 0 10px}"
+            ".row{display:flex;justify-content:space-between;padding:4px 0;font-size:14px}"
+            "button{background:#1d3557;color:#fff;border:1px solid #38d6ff;border-radius:8px;padding:8px 12px;margin:3px;font-weight:600}"
+            "button.g{border-color:#4ef0a5;color:#4ef0a5}input[type=file]{width:100%;margin:8px 0;color:#ccc}"
+            ".pkg{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #1e3252;padding:6px 0;font-size:13px}"
+            "#msg{color:#ffd166;font-size:13px;margin-top:6px}</style></head><body>"
+            "<h1>NEXORA GAME STUDIO v01.02</h1>"
+            "<div class=\"card\"><h2>LIVE STATUS</h2><div id=\"st\">Loading...</div><div id=\"msg\"></div></div>"
+            "<div class=\"card\"><h2>FAN CONTROL (/dev/icc_fan)</h2>"
+            "<button onclick=\"setFan(60)\">60C</button><button onclick=\"setFan(65)\">65C</button>"
+            "<button onclick=\"setFan(70)\">70C</button><button onclick=\"setFan(75)\">75C</button>"
+            "<button class=\"g\" onclick=\"setFan(79)\">79C DEFAULT</button></div>"
+            "<div class=\"card\"><h2>UPLOAD PKG OR IMAGE</h2>"
+            "<input type=\"file\" id=\"f\"><button class=\"g\" onclick=\"up()\">UPLOAD TO PS4</button></div>"
+            "<div class=\"card\"><h2>PKG INSTALLER (/data &amp; /mnt/usb0)</h2>"
+            "<button onclick=\"loadPkgs()\">REFRESH LIST</button><div id=\"pkgs\"></div></div>"
+            "<script>"
+            "function msg(t){document.getElementById('msg').textContent=t}"
+            "async function stat(){try{const r=await fetch('/api/status');const d=await r.json();"
+            "document.getElementById('st').innerHTML="
+            "`<div class=row><span>FW</span><b>${d.fw}</b></div>`"
+            "+`<div class=row><span>CPU / SoC</span><b>${d.cpu}C / ${d.soc}C</b></div>`"
+            "+`<div class=row><span>Fan Target</span><b>${d.fan}C</b></div>`"
+            "+`<div class=row><span>HDD Free</span><b>${d.hdd_free} / ${d.hdd_total} GB</b></div>`"
+            "+`<div class=row><span>USB0 Free</span><b>${d.usb_free} / ${d.usb_total} GB</b></div>`"
+            "+`<div class=row><span>Games</span><b>${d.games}</b></div>`"
+            "+`<div class=row><span>Last</span><b>${d.last}</b></div>`;}catch(e){}}"
+            "async function setFan(t){msg('Setting fan '+t+'C...');const r=await fetch('/api/fan?temp='+t);const d=await r.json();msg(d.ok?'Fan set to '+d.fan+'C':'Fan error: '+d.ret);stat()}"
+            "async function up(){const f=document.getElementById('f').files[0];if(!f){msg('Select a file first');return;}"
+            "msg('Uploading '+f.name+'...');try{const r=await fetch('/api/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f});"
+            "const d=await r.json();msg(d.ok?'Uploaded: '+d.path:'Upload failed');loadPkgs();}catch(e){msg('Upload error')}}"
+            "async function loadPkgs(){const r=await fetch('/api/pkgs');const list=await r.json();"
+            "document.getElementById('pkgs').innerHTML=list.length?list.map(p=>`<div class=pkg><span>${p.name} (${p.mb} MB)</span><button class=g onclick=\"inst('${encodeURIComponent(p.path)}')\">INSTALL</button></div>`).join(''):'No PKG files found';}"
+            "async function inst(p){msg('Installing...');const r=await fetch('/api/install?path='+p);const d=await r.json();msg(d.ok?'Install started! Check PS4 notifications':'Failed: '+d.hex);stat()}"
+            "stat();loadPkgs();setInterval(stat,3000);"
+            "</script></body></html>";
+        sendHttpResponse(cfd, "200 OK", "text/html; charset=utf-8", html, strlen(html));
+    }
+    close(cfd);
 }
 
 static void loadSaveBackupsList() {
@@ -1569,6 +2025,11 @@ static void renderHome() {
     drawText(st1, 95, 834, 3, g_unjailStatus == 0 ? 80 : 255, g_unjailStatus == 0 ? 245 : 120, g_unjailStatus == 0 ? 170 : 120);
     drawText(st2, 660, 834, 3, 220, 235, 250);
     drawText(st3, 1270, 834, 3, 120, 245, 185);
+    char webBuf[96];
+    if (g_webRunning && strcmp(g_ps4IpStr, "0.0.0.0") != 0) snprintf(webBuf, sizeof(webBuf), "WEB PANEL: http://%s:%d  |  FAN: %dC", g_ps4IpStr, WEB_PORT, g_fanTargetC);
+    else if (g_webRunning) snprintf(webBuf, sizeof(webBuf), "WEB PANEL: PORT %d (NO IP)  |  FAN: %dC", WEB_PORT, g_fanTargetC);
+    else snprintf(webBuf, sizeof(webBuf), "WEB PANEL: OFF (L2 IN SYS INFO)  |  FAN: %dC", g_fanTargetC);
+    drawText(webBuf, 95, 878, 2, t.accR, t.accG, t.accB);
 
     renderFooter("X OPEN   TRI RESUME LAST   SQ THEME   R3 BACKUP ALL   R1 RESCAN   OPTIONS EXIT");
 }
@@ -1777,7 +2238,7 @@ static void renderSystemInfo() {
     drawText("ALL GAME SAVES -> /DATA & USB0", 130, 842, 2, 120, 245, 185);
 
     drawRect(980, 160, 880, 775, t.hdrR, t.hdrG, t.hdrB); drawBorder(980, 160, 880, 775, t.brdR, t.brdG, t.brdB);
-    drawText("DUALSHOCK 4 LIVE STATE", 1020, 198, 4, t.accR, t.accG, t.accB);
+    drawText("DUALSHOCK 4 & CONTROLS", 1020, 198, 4, t.accR, t.accG, t.accB);
     snprintf(b, sizeof(b), "PAD HANDLE: %d   USER: %d", g_padHandle, g_userId); drawText(b, 1020, 274, 3, 240, 245, 255);
     snprintf(b, sizeof(b), "CONNECTED: %s", g_padState.connected ? "YES" : "NO");
     drawText(b, 1020, 338, 3, g_padState.connected ? 70 : 255, g_padState.connected ? 240 : 110, g_padState.connected ? 165 : 110);
@@ -1785,7 +2246,19 @@ static void renderSystemInfo() {
     snprintf(b, sizeof(b), "L-STICK: X=%d Y=%d", g_padState.leftStick.x, g_padState.leftStick.y); drawText(b, 1020, 466, 3, 210, 225, 245);
     snprintf(b, sizeof(b), "R-STICK: X=%d Y=%d", g_padState.rightStick.x, g_padState.rightStick.y); drawText(b, 1020, 530, 3, 210, 225, 245);
     snprintf(b, sizeof(b), "TRIGGERS: L2=%d R2=%d", g_padState.analogButtons.l2, g_padState.analogButtons.r2); drawText(b, 1020, 594, 3, 210, 225, 245);
-    renderFooter("TRI BACKUP ALL   SQ THEME   R1 RESCAN   O BACK   OPTIONS EXIT");
+
+    drawRect(1020, 668, 800, 102, t.cardR, t.cardG, t.cardB); drawBorder(1020, 668, 800, 102, t.accR, t.accG, t.accB);
+    snprintf(b, sizeof(b), "FAN TARGET: %d C  (%s)", g_fanTargetC, g_fanLastRet == 0 ? "APPLIED" : (g_fanLastRet == -999 ? "DEFAULT" : "ERR"));
+    drawText(b, 1045, 690, 3, 255, 210, 110);
+    drawText("LEFT/RIGHT: 60C / 65C / 70C / 75C / 79C", 1045, 730, 2, 185, 215, 245);
+
+    drawRect(1020, 782, 800, 96, t.cardR, t.cardG, t.cardB); drawBorder(1020, 782, 800, 96, g_webRunning ? 80 : 255, g_webRunning ? 245 : 140, g_webRunning ? 170 : 120);
+    if (g_webRunning) snprintf(b, sizeof(b), "WEB: http://%s:%d", g_ps4IpStr, WEB_PORT);
+    else snprintf(b, sizeof(b), "WEB PANEL: STOPPED");
+    drawText(b, 1045, 804, 3, g_webRunning ? 80 : 255, g_webRunning ? 245 : 140, g_webRunning ? 170 : 120);
+    drawText("PRESS L2 TO START / STOP ANDROID WEB PANEL", 1045, 842, 2, 185, 215, 245);
+
+    renderFooter("L/R FAN   L2 WEB   TRI BACKUP ALL   SQ THEME   O BACK   OPTIONS EXIT");
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,6 +2427,15 @@ static void handleInput() {
         }
     } else if (g_screen == SCREEN_SYSTEM) {
         if (pressed & ORBIS_PAD_BUTTON_CIRCLE) g_screen = SCREEN_HOME;
+        else if (pressed & ORBIS_PAD_BUTTON_LEFT) cycleFanPreset(-1);
+        else if (pressed & ORBIS_PAD_BUTTON_RIGHT) cycleFanPreset(1);
+        else if (pressed & ORBIS_PAD_BUTTON_L2) {
+            if (g_webRunning) { stopWebServer(); setToast("WEB PANEL STOPPED", false, 2500); }
+            else if (startWebServer()) {
+                char msg[128]; snprintf(msg, sizeof(msg), "WEB PANEL: http://%s:%d", g_ps4IpStr, WEB_PORT);
+                setToast(msg, false, 4500);
+            } else setToast("WEB PANEL START FAILED", true, 4000);
+        }
         else if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) exportAllGamesSaves();
         else if (pressed & ORBIS_PAD_BUTTON_SQUARE) {
             g_themeIdx = (g_themeIdx + 1) % 4; saveConfig();
@@ -1973,19 +2455,22 @@ int main(int argc, char* argv[]) {
     memset(&g_padState, 0, sizeof(g_padState));
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) cleanExitToHome();
-    g_window = SDL_CreateWindow("NEXORA GAME STUDIO v01.01", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
+    g_window = SDL_CreateWindow("NEXORA GAME STUDIO v01.02", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
     if (!g_window) cleanExitToHome();
     g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
     if (!g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, 0);
     if (!g_renderer) cleanExitToHome();
 
     loadConfig();
+    if (g_fanTargetC != 79) applyFanThreshold(g_fanTargetC, false);
+    startWebServer();
     scanAllGames();
     refreshSystemStats(true);
 
     while (g_running) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) if (ev.type == SDL_QUIT) g_running = false;
+        pollWebServer();
         handleInput();
         if (g_screen == SCREEN_HOME) renderHome();
         else if (g_screen == SCREEN_LIBRARY) renderListScreen(false);
@@ -1998,6 +2483,7 @@ int main(int argc, char* argv[]) {
         SDL_Delay(16);
     }
 
+    stopWebServer();
     cleanExitToHome();
     return 0;
 }
