@@ -10,9 +10,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#define pid_t jbc_pid_t
 extern "C" {
 #include "jailbreak.h"
 }
+#undef pid_t
 
 static const int SCREEN_W = 1920;
 static const int SCREEN_H = 1080;
