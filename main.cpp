@@ -34,8 +34,8 @@ static const int MAX_FAVS = 256;
 static const int MAX_PICKER_ITEMS = 256;
 static const int MAX_SAVES_LIST = 256;
 static const int ICON_SIZE = 512;
-static const int PIC_W = 1280;
-static const int PIC_H = 720;
+static const int PIC_W = 1920;
+static const int PIC_H = 1080;
 static const size_t MAX_IMAGE_FILE_SIZE = 6 * 1024 * 1024;
 
 static const char* FAV_FILE_PATH = "/data/nexora_favorites.txt";
@@ -536,15 +536,18 @@ static uint64_t computeGameSize(GameEntry* ge) {
     if (ge->sizeComputed) return ge->sizeBytes;
     ge->sizeComputed = true;
     uint64_t total = 0;
-    const char* pkgPaths[] = {
-        "/user/app/%s/app.pkg", "/user/patch/%s/patch.pkg",
-        "/mnt/ext0/user/app/%s/app.pkg", "/mnt/ext0/user/patch/%s/patch.pkg"
+    const char* gameDirs[] = {
+        "/user/app/%s", "/user/patch/%s",
+        "/mnt/ext0/user/app/%s", "/mnt/ext0/user/patch/%s",
+        "/user/addcont/%s", "/mnt/ext0/user/addcont/%s"
     };
     char path[256];
-    struct stat st;
-    for (size_t i = 0; i < sizeof(pkgPaths) / sizeof(pkgPaths[0]); i++) {
-        snprintf(path, sizeof(path), pkgPaths[i], ge->titleId);
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) total += (uint64_t)st.st_size;
+    for (size_t i = 0; i < sizeof(gameDirs) / sizeof(gameDirs[0]); i++) {
+        snprintf(path, sizeof(path), gameDirs[i], ge->titleId);
+        if (dirExists(path)) {
+            int dummyFiles = 0;
+            measureDirRecursive(path, &dummyFiles, &total, 0);
+        }
     }
     ge->sizeBytes = total;
     return total;
@@ -1022,26 +1025,32 @@ static bool applyCustomImageToSystem(GameEntry* ge, const char* srcImagePath, Pi
             setToast(msg, false, 6000); return true;
         }
     } else {
-        char bkpPic[320], origPic[256], customPic[256];
-        snprintf(bkpPic, sizeof(bkpPic), "%s/pic1.png", backupDir);
-        snprintf(origPic, sizeof(origPic), "/user/appmeta/%s/pic1.png", ge->titleId);
-        if (!fileReadable(bkpPic) && fileReadable(origPic)) copyFileBinary(origPic, bkpPic, nullptr);
+        char bkpPic1[320], bkpPic0[320], origPic1[256], origPic0[256], customPic[256];
+        snprintf(bkpPic1, sizeof(bkpPic1), "%s/pic1.png", backupDir);
+        snprintf(bkpPic0, sizeof(bkpPic0), "%s/pic0.png", backupDir);
+        snprintf(origPic1, sizeof(origPic1), "/user/appmeta/%s/pic1.png", ge->titleId);
+        snprintf(origPic0, sizeof(origPic0), "/user/appmeta/%s/pic0.png", ge->titleId);
+        if (!fileReadable(bkpPic1) && fileReadable(origPic1)) copyFileBinary(origPic1, bkpPic1, nullptr);
+        if (!fileReadable(bkpPic0) && fileReadable(origPic0)) copyFileBinary(origPic0, bkpPic0, nullptr);
 
         mkdirRecursive(CUSTOM_PICS_DIR);
         snprintf(customPic, sizeof(customPic), "%s/%s.png", CUSTOM_PICS_DIR, ge->titleId);
         bool savedLocal = saveRgbaAsPng(customPic, dstRgba, dw, dh);
         for (size_t i = 0; i < sizeof(targetDirs) / sizeof(targetDirs[0]); i++) {
-            char dPath[256], tPic[320];
+            char dPath[256], tPic1[320], tPic0[320];
             snprintf(dPath, sizeof(dPath), targetDirs[i], ge->titleId);
             if (!dirExists(dPath)) continue;
-            snprintf(tPic, sizeof(tPic), "%s/pic1.png", dPath);
-            if (saveRgbaAsPng(tPic, dstRgba, dw, dh)) replacedCount++;
+            snprintf(tPic1, sizeof(tPic1), "%s/pic1.png", dPath);
+            snprintf(tPic0, sizeof(tPic0), "%s/pic0.png", dPath);
+            bool ok1 = saveRgbaAsPng(tPic1, dstRgba, dw, dh);
+            bool ok0 = saveRgbaAsPng(tPic0, dstRgba, dw, dh);
+            if (ok1 || ok0) replacedCount++;
         }
         free(dstRgba);
         if (savedLocal || replacedCount > 0) {
-            snprintf(ge->picPath, sizeof(ge->picPath), "%s", savedLocal ? customPic : origPic);
+            snprintf(ge->picPath, sizeof(ge->picPath), "%s", savedLocal ? customPic : origPic1);
             clearImageCaches();
-            char msg[180]; snprintf(msg, sizeof(msg), "PIC1 REPLACED (%d PATHS) - REBOOT PS4", replacedCount);
+            char msg[180]; snprintf(msg, sizeof(msg), "SPLASH PIC0+PIC1 REPLACED (%d PATHS) - REBOOT PS4", replacedCount);
             setToast(msg, false, 6000); return true;
         }
     }
@@ -1051,15 +1060,16 @@ static bool applyCustomImageToSystem(GameEntry* ge, const char* srcImagePath, Pi
 
 static void restoreOriginalIconAndPic(GameEntry* ge) {
     if (!ge) return;
-    char bkpPng[320], bkpDds[320], bkpPic[320], customPng[256], customPic[256];
+    char bkpPng[320], bkpDds[320], bkpPic1[320], bkpPic0[320], customPng[256], customPic[256];
     snprintf(bkpPng, sizeof(bkpPng), "%s/%s/icon0.png", ICON_BACKUP_DIR, ge->titleId);
     snprintf(bkpDds, sizeof(bkpDds), "%s/%s/icon0.dds", ICON_BACKUP_DIR, ge->titleId);
-    snprintf(bkpPic, sizeof(bkpPic), "%s/%s/pic1.png", ICON_BACKUP_DIR, ge->titleId);
+    snprintf(bkpPic1, sizeof(bkpPic1), "%s/%s/pic1.png", ICON_BACKUP_DIR, ge->titleId);
+    snprintf(bkpPic0, sizeof(bkpPic0), "%s/%s/pic0.png", ICON_BACKUP_DIR, ge->titleId);
     snprintf(customPng, sizeof(customPng), "%s/%s.png", CUSTOM_ICONS_DIR, ge->titleId);
     snprintf(customPic, sizeof(customPic), "%s/%s.png", CUSTOM_PICS_DIR, ge->titleId);
 
-    bool hPng = fileReadable(bkpPng), hDds = fileReadable(bkpDds), hPic = fileReadable(bkpPic);
-    if (!hPng && !hDds && !hPic) { setToast("NO ORIGINAL BACKUP FOUND", true, 4500); return; }
+    bool hPng = fileReadable(bkpPng), hDds = fileReadable(bkpDds), hPic1 = fileReadable(bkpPic1), hPic0 = fileReadable(bkpPic0);
+    if (!hPng && !hDds && !hPic1 && !hPic0) { setToast("NO ORIGINAL BACKUP FOUND", true, 4500); return; }
 
     const char* targetDirs[] = {
         "/user/appmeta/%s", "/user/appmeta/external/%s",
@@ -1067,16 +1077,18 @@ static void restoreOriginalIconAndPic(GameEntry* ge) {
     };
     int restored = 0;
     for (size_t i = 0; i < sizeof(targetDirs) / sizeof(targetDirs[0]); i++) {
-        char dPath[256], tPng[320], tDds[320], tPic[320];
+        char dPath[256], tPng[320], tDds[320], tPic1[320], tPic0[320];
         snprintf(dPath, sizeof(dPath), targetDirs[i], ge->titleId);
         if (!dirExists(dPath)) continue;
         snprintf(tPng, sizeof(tPng), "%s/icon0.png", dPath);
         snprintf(tDds, sizeof(tDds), "%s/icon0.dds", dPath);
-        snprintf(tPic, sizeof(tPic), "%s/pic1.png", dPath);
+        snprintf(tPic1, sizeof(tPic1), "%s/pic1.png", dPath);
+        snprintf(tPic0, sizeof(tPic0), "%s/pic0.png", dPath);
         bool ok = false;
         if (hPng) ok |= copyFileBinary(bkpPng, tPng, nullptr);
         if (hDds) ok |= copyFileBinary(bkpDds, tDds, nullptr);
-        if (hPic) ok |= copyFileBinary(bkpPic, tPic, nullptr);
+        if (hPic1) ok |= copyFileBinary(bkpPic1, tPic1, nullptr);
+        if (hPic0) ok |= copyFileBinary(bkpPic0, tPic0, nullptr);
         if (ok) restored++;
     }
     unlink(customPng); unlink(customPic);
