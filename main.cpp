@@ -668,8 +668,18 @@ struct OrbisStatfs {
 static bool queryOrbisSpaceGB(const char* path, uint64_t* outTotalGB, uint64_t* outFreeGB) {
     struct OrbisStatfs stfs;
     memset(&stfs, 0, sizeof(stfs));
-    // FreeBSD/Orbis SYS_statfs = 396
-    int rc = syscall(396, path, &stfs);
+    // FreeBSD/Orbis SYS_statfs = 396 (direct inline syscall avoids missing header/link symbol in OpenOrbis)
+    int64_t ret = -1;
+    uint64_t sysNum = 396;
+    uint8_t carry = 0;
+    asm volatile(
+        "syscall\n"
+        "setc %1\n"
+        : "=a"(ret), "=q"(carry)
+        : "0"(sysNum), "D"(path), "S"(&stfs)
+        : "rcx", "r11", "memory"
+    );
+    int rc = carry ? -1 : (int)ret;
     if (rc != 0 || stfs.f_bsize == 0 || stfs.f_blocks == 0) return false;
     uint64_t totalBytes = stfs.f_blocks * stfs.f_bsize;
     uint64_t freeBlocks = (stfs.f_bavail > 0) ? (uint64_t)stfs.f_bavail : stfs.f_bfree;
