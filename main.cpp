@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -1542,12 +1543,131 @@ static void sendAll(int fd, const char* data, size_t len) {
 }
 
 static void sendHttpResponse(int fd, const char* status, const char* contentType, const char* body, size_t bodyLen) {
-    char hdr[384];
+    char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, X-Filename\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n",
         status, contentType, bodyLen);
     if (hlen > 0) sendAll(fd, hdr, (size_t)hlen);
     if (body && bodyLen > 0) sendAll(fd, body, bodyLen);
+}
+
+// ---------------------------------------------------------------------------
+// Direct HTTP/HTTPS URL downloader -> /data/<file>.pkg (libSceHttp + libSceSsl)
+// ---------------------------------------------------------------------------
+typedef int (*NetPoolCreateFn)(const char* name, int size, int flags);
+typedef int (*SslInitFn)(size_t poolSize);
+typedef int (*HttpInitFn)(int libnetMemId, int libsslCtxId, size_t poolSize);
+typedef int (*HttpCreateTplFn)(int httpCtxId, const char* userAgent, int httpVer, int isAutoProxyConf);
+typedef int (*HttpCreateConnFn)(int tplId, const char* url, int enableKeepalive);
+typedef int (*HttpCreateReqFn)(int connId, int method, const char* url, uint64_t contentLength);
+typedef int (*HttpSendReqFn)(int reqId, const void* postData, size_t size);
+typedef int (*HttpGetStatusFn)(int reqId, int* statusCode);
+typedef int (*HttpReadDataFn)(int reqId, void* data, size_t size);
+typedef int (*HttpDeleteIdFn)(int id);
+typedef int (*HttpTermFn)(int id);
+
+static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* outBytes) {
+    if (outBytes) *outBytes = 0;
+    if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) return -1001;
+
+    ensureNetInitialized();
+    int netMod = sceKernelLoadStartModule("/system/common/lib/libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (netMod < 0) netMod = sceKernelLoadStartModule("libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
+    int sslMod = sceKernelLoadStartModule("/system/common/lib/libSceSsl.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (sslMod < 0) sslMod = sceKernelLoadStartModule("libSceSsl.sprx", 0, nullptr, 0, nullptr, nullptr);
+    int httpMod = sceKernelLoadStartModule("/system/common/lib/libSceHttp.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (httpMod < 0) httpMod = sceKernelLoadStartModule("libSceHttp.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (netMod < 0 || sslMod < 0 || httpMod < 0) return -1002;
+
+    void *sPool=nullptr, *sSsl=nullptr, *sHttpInit=nullptr, *sTpl=nullptr, *sConn=nullptr;
+    void *sReq=nullptr, *sSend=nullptr, *sStat=nullptr, *sRead=nullptr;
+    void *sDelReq=nullptr, *sDelConn=nullptr, *sDelTpl=nullptr;
+    sceKernelDlsym(netMod, "sceNetPoolCreate", &sPool);
+    sceKernelDlsym(sslMod, "sceSslInit", &sSsl);
+    sceKernelDlsym(httpMod, "sceHttpInit", &sHttpInit);
+    sceKernelDlsym(httpMod, "sceHttpCreateTemplate", &sTpl);
+    sceKernelDlsym(httpMod, "sceHttpCreateConnectionWithURL", &sConn);
+    sceKernelDlsym(httpMod, "sceHttpCreateRequestWithURL", &sReq);
+    sceKernelDlsym(httpMod, "sceHttpSendRequest", &sSend);
+    sceKernelDlsym(httpMod, "sceHttpGetStatusCode", &sStat);
+    sceKernelDlsym(httpMod, "sceHttpReadData", &sRead);
+    sceKernelDlsym(httpMod, "sceHttpDeleteRequest", &sDelReq);
+    sceKernelDlsym(httpMod, "sceHttpDeleteConnection", &sDelConn);
+    sceKernelDlsym(httpMod, "sceHttpDeleteTemplate", &sDelTpl);
+
+    if (!sPool || !sSsl || !sHttpInit || !sTpl || !sConn || !sReq || !sSend || !sRead) return -1003;
+
+    int netMemId = ((NetPoolCreateFn)sPool)("nexora_dl", 64 * 1024, 0);
+    if (netMemId < 0) return netMemId;
+    int sslCtx = ((SslInitFn)sSsl)(300 * 1024);
+    if (sslCtx < 0) return sslCtx;
+    int httpCtx = ((HttpInitFn)sHttpInit)(netMemId, sslCtx, 256 * 1024);
+    if (httpCtx < 0) return httpCtx;
+
+    int tpl = ((HttpCreateTplFn)sTpl)(httpCtx, "NEXORA-PS4/1.2", 2, 0);
+    if (tpl < 0) return tpl;
+    int conn = ((HttpCreateConnFn)sConn)(tpl, url, 1);
+    if (conn < 0) { if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl); return conn; }
+    // method 0 = GET
+    int req = ((HttpCreateReqFn)sReq)(conn, 0, url, 0);
+    if (req < 0) {
+        if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
+        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        return req;
+    }
+
+    int sret = ((HttpSendReqFn)sSend)(req, nullptr, 0);
+    if (sret < 0) {
+        if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
+        if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
+        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        return sret;
+    }
+
+    int status = 0;
+    if (sStat) ((HttpGetStatusFn)sStat)(req, &status);
+    if (status >= 400) {
+        if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
+        if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
+        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        return -status;
+    }
+
+    int outFd = open(destPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (outFd < 0) {
+        if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
+        if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
+        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        return -1004;
+    }
+
+    static uint8_t dlBuf[32768];
+    uint64_t total = 0;
+    while (true) {
+        int r = ((HttpReadDataFn)sRead)(req, dlBuf, sizeof(dlBuf));
+        if (r < 0) { total = 0; close(outFd); unlink(destPath);
+            if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
+            if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
+            if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+            return r;
+        }
+        if (r == 0) break;
+        write(outFd, dlBuf, (size_t)r);
+        total += (uint64_t)r;
+    }
+    fsync(outFd);
+    close(outFd);
+    if (outBytes) *outBytes = total;
+
+    if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
+    if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
+    if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+    return (total > 0) ? 0 : -1005;
 }
 
 static void appendPkgJsonDir(const char* dirPath, char* out, size_t outSz, size_t* pos, bool* first) {
@@ -1572,11 +1692,21 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
     snprintf(fname, sizeof(fname), "%s", filenameRaw);
     sanitizeUploadName(fname);
 
-    // Parse Content-Length
-    int64_t contentLen = 0;
-    const char* cl = strstr(reqHdr, "Content-Length:");
-    if (!cl) cl = strstr(reqHdr, "content-length:");
-    if (cl) contentLen = strtoll(cl + 15, nullptr, 10);
+    // Parse Content-Length (case-insensitive)
+    int64_t contentLen = -1;
+    for (const char* p = reqHdr; *p; p++) {
+        if ((p == reqHdr || p[-1] == '\n') &&
+            (strncmp(p, "Content-Length:", 15) == 0 || strncmp(p, "content-length:", 15) == 0 ||
+             strncmp(p, "Content-length:", 15) == 0)) {
+            contentLen = strtoll(p + 15, nullptr, 10);
+            break;
+        }
+    }
+
+    if (strstr(reqHdr, "100-continue") || strstr(reqHdr, "100-Continue")) {
+        const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
+        sendAll(cfd, cont, strlen(cont));
+    }
 
     bool isPkg = isPkgFileName(fname);
     if (!isPkg) mkdirRecursive(WEB_UPLOAD_DIR);
@@ -1585,8 +1715,9 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
 
     int outFd = open(destPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (outFd < 0) {
-        const char* err = "{\"ok\":false,\"error\":\"cannot create file\"}";
-        sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
+        char err[160];
+        int el = snprintf(err, sizeof(err), "{\"ok\":false,\"error\":\"open failed errno=%d\"}", errno);
+        sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, (size_t)el);
         return;
     }
 
@@ -1599,15 +1730,26 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
         }
     }
 
-    // Read remaining bytes (temporarily blocking with small loop limit)
-    int fl = fcntl(cfd, F_GETFL, 0);
-    if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
-    char chunk[16384];
-    while (contentLen == 0 || written < contentLen) {
-        ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
-        if (n <= 0) break;
-        write(outFd, chunk, (size_t)n);
-        written += n;
+    static char chunk[32768];
+    int zeroRetries = 0;
+    while (contentLen < 0 || written < contentLen) {
+        size_t toRead = sizeof(chunk);
+        if (contentLen >= 0) {
+            int64_t remain = contentLen - written;
+            if (remain <= 0) break;
+            if ((int64_t)toRead > remain) toRead = (size_t)remain;
+        }
+        ssize_t n = recv(cfd, chunk, toRead, 0);
+        if (n > 0) {
+            write(outFd, chunk, (size_t)n);
+            written += n;
+            zeroRetries = 0;
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+            if (++zeroRetries > 20) break;
+            SDL_Delay(5);
+        } else {
+            break;
+        }
     }
     fsync(outFd);
     close(outFd);
@@ -1617,9 +1759,11 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
     setToast(msg, false, 4500);
     snprintf(g_webLastEvent, sizeof(g_webLastEvent), "UPLOADED %s", fname);
 
-    char resp[320];
-    int rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"path\":\"%s\",\"bytes\":%lld}", destPath, (long long)written);
-    sendHttpResponse(cfd, "200 OK", "application/json", resp, (size_t)rlen);
+    char resp[360];
+    bool ok = (written > 0) && (contentLen <= 0 || written == contentLen);
+    int rlen = snprintf(resp, sizeof(resp), "{\"ok\":%s,\"path\":\"%s\",\"bytes\":%lld,\"expected\":%lld}",
+        ok ? "true" : "false", destPath, (long long)written, (long long)contentLen);
+    sendHttpResponse(cfd, ok ? "200 OK" : "400 Bad Request", "application/json", resp, (size_t)rlen);
 }
 
 static void pollWebServer() {
@@ -1629,9 +1773,24 @@ static void pollWebServer() {
     int cfd = accept(g_webListenFd, (struct sockaddr*)&cli, &clen);
     if (cfd < 0) return;
 
-    char req[8192];
-    memset(req, 0, sizeof(req));
-    ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
+    // Make accepted client socket blocking with 15s receive timeout so Android uploads never drop
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
+    struct timeval tv;
+    tv.tv_sec = 15; tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    static char req[16384];
+    ssize_t n = 0;
+    const char* hdrEnd = nullptr;
+    while (n < (ssize_t)sizeof(req) - 1) {
+        ssize_t r = recv(cfd, req + n, sizeof(req) - 1 - (size_t)n, 0);
+        if (r <= 0) break;
+        n += r;
+        req[n] = '\0';
+        hdrEnd = strstr(req, "\r\n\r\n");
+        if (hdrEnd) break;
+    }
     if (n <= 0) { close(cfd); return; }
 
     char method[12] = "", fullUrl[512] = "";
@@ -1649,12 +1808,40 @@ static void pollWebServer() {
         snprintf(path, sizeof(path), "%s", fullUrl);
     }
 
-    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/upload") == 0) {
+    if (strcmp(method, "OPTIONS") == 0) {
+        sendHttpResponse(cfd, "204 No Content", "text/plain", "", 0);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/upload") == 0) {
         char fname[256] = "upload.bin";
         getQueryParam(query, "name", fname, sizeof(fname));
-        const char* bodyStart = strstr(req, "\r\n\r\n");
-        if (bodyStart) bodyStart += 4;
+        const char* bodyStart = hdrEnd ? (hdrEnd + 4) : nullptr;
         handleWebUpload(cfd, req, n, bodyStart, fname);
+    } else if (strcmp(path, "/api/download") == 0) {
+        char url[512] = "", fname[192] = "";
+        getQueryParam(query, "url", url, sizeof(url));
+        getQueryParam(query, "name", fname, sizeof(fname));
+        if (!fname[0]) {
+            const char* sl = strrchr(url, '/');
+            if (sl && sl[1]) snprintf(fname, sizeof(fname), "%s", sl + 1);
+            else strcpy(fname, "download.pkg");
+            char* q = strchr(fname, '?'); if (q) *q = '\0';
+        }
+        sanitizeUploadName(fname);
+        if (!isPkgFileName(fname)) strncat(fname, ".pkg", sizeof(fname) - strlen(fname) - 1);
+        char dest[512];
+        snprintf(dest, sizeof(dest), "/data/%s", fname);
+        uint64_t dlBytes = 0;
+        int dret = downloadUrlToFile(url, dest, &dlBytes);
+        char json[360];
+        if (dret == 0) {
+            int iret = installPkgFile(dest);
+            int jl = snprintf(json, sizeof(json), "{\"ok\":%s,\"path\":\"%s\",\"bytes\":%llu,\"install_ret\":%d,\"hex\":\"0x%08X\"}",
+                iret == 0 ? "true" : "false", dest, (unsigned long long)dlBytes, iret, (unsigned int)iret);
+            sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+        } else {
+            int jl = snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"download failed\",\"ret\":%d,\"hex\":\"0x%08X\"}",
+                dret, (unsigned int)dret);
+            sendHttpResponse(cfd, "500 Internal Server Error", "application/json", json, (size_t)jl);
+        }
     } else if (strcmp(path, "/api/status") == 0) {
         refreshSystemStats(false);
         char json[640];
@@ -1711,6 +1898,9 @@ static void pollWebServer() {
             "<button onclick=\"setFan(60)\">60C</button><button onclick=\"setFan(65)\">65C</button>"
             "<button onclick=\"setFan(70)\">70C</button><button onclick=\"setFan(75)\">75C</button>"
             "<button class=\"g\" onclick=\"setFan(79)\">79C DEFAULT</button></div>"
+            "<div class=\"card\"><h2>DIRECT PKG URL DOWNLOAD</h2>"
+            "<input type=\"url\" id=\"u\" placeholder=\"https://example.com/app.pkg\" style=\"width:100%;padding:8px;border-radius:8px;border:1px solid #2b4570;background:#0b1220;color:#fff;box-sizing:border-box;margin-bottom:8px\">"
+            "<button class=\"g\" onclick=\"dl()\">DOWNLOAD &amp; INSTALL</button></div>"
             "<div class=\"card\"><h2>UPLOAD PKG OR IMAGE</h2>"
             "<input type=\"file\" id=\"f\"><button class=\"g\" onclick=\"up()\">UPLOAD TO PS4</button></div>"
             "<div class=\"card\"><h2>PKG INSTALLER (/data &amp; /mnt/usb0)</h2>"
@@ -1727,9 +1917,12 @@ static void pollWebServer() {
             "+`<div class=row><span>Games</span><b>${d.games}</b></div>`"
             "+`<div class=row><span>Last</span><b>${d.last}</b></div>`;}catch(e){}}"
             "async function setFan(t){msg('Setting fan '+t+'C...');const r=await fetch('/api/fan?temp='+t);const d=await r.json();msg(d.ok?'Fan set to '+d.fan+'C':'Fan error: '+d.ret);stat()}"
+            "async function dl(){const u=document.getElementById('u').value.trim();if(!u){msg('Paste a direct .pkg URL first');return;}"
+            "msg('Downloading to PS4...');try{const r=await fetch('/api/download?url='+encodeURIComponent(u));"
+            "const d=await r.json();msg(d.ok?'Downloaded & install started!':'Error: '+(d.hex||d.error));loadPkgs();stat();}catch(e){msg('Download error: '+e.message)}}"
             "async function up(){const f=document.getElementById('f').files[0];if(!f){msg('Select a file first');return;}"
-            "msg('Uploading '+f.name+'...');try{const r=await fetch('/api/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f});"
-            "const d=await r.json();msg(d.ok?'Uploaded: '+d.path:'Upload failed');loadPkgs();}catch(e){msg('Upload error')}}"
+            "msg('Uploading '+f.name+' ('+(f.size/1048576).toFixed(1)+' MB)...');try{const r=await fetch('/api/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f});"
+            "const d=await r.json();msg(d.ok?'Uploaded: '+d.path:'Upload failed: '+(d.error||d.bytes+'/'+d.expected));loadPkgs();}catch(e){msg('Upload error: '+e.message)}}"
             "async function loadPkgs(){const r=await fetch('/api/pkgs');const list=await r.json();"
             "document.getElementById('pkgs').innerHTML=list.length?list.map(p=>`<div class=pkg><span>${p.name} (${p.mb} MB)</span><button class=g onclick=\"inst('${encodeURIComponent(p.path)}')\">INSTALL</button></div>`).join(''):'No PKG files found';}"
             "async function inst(p){msg('Installing...');const r=await fetch('/api/install?path='+p);const d=await r.json();msg(d.ok?'Install started! Check PS4 notifications':'Failed: '+d.hex);stat()}"
@@ -2282,12 +2475,42 @@ static void renderSystemInfo() {
 // ---------------------------------------------------------------------------
 // Input handling
 // ---------------------------------------------------------------------------
+static uint32_t g_holdDirMask = 0;
+static uint32_t g_holdStartMs = 0;
+static uint32_t g_lastRepeatMs = 0;
+
 static void handleInput() {
     if (g_padHandle < 0) return;
     if (scePadReadState(g_padHandle, &g_padState) != 0) return;
     uint32_t curr = g_padState.buttons;
+
+    // Map Left Analog Stick gently onto D-pad directions for smooth navigation
+    uint32_t stickDir = 0;
+    if (g_padState.leftStick.y < 60) stickDir |= ORBIS_PAD_BUTTON_UP;
+    else if (g_padState.leftStick.y > 195) stickDir |= ORBIS_PAD_BUTTON_DOWN;
+    if (g_padState.leftStick.x < 60) stickDir |= ORBIS_PAD_BUTTON_LEFT;
+    else if (g_padState.leftStick.x > 195) stickDir |= ORBIS_PAD_BUTTON_RIGHT;
+    curr |= stickDir;
+
     uint32_t pressed = curr & (~g_prevButtons);
     g_prevButtons = curr;
+
+    // Smooth auto-repeat when holding UP/DOWN/LEFT/RIGHT (0ms initial, 300ms delay, 70ms repeat)
+    const uint32_t DIR_MASK = ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_DOWN | ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT;
+    uint32_t heldDirs = curr & DIR_MASK;
+    uint32_t nowMs = SDL_GetTicks();
+    if (heldDirs != 0) {
+        if (heldDirs != g_holdDirMask) {
+            g_holdDirMask = heldDirs;
+            g_holdStartMs = nowMs;
+            g_lastRepeatMs = nowMs;
+        } else if (nowMs - g_holdStartMs >= 300 && nowMs - g_lastRepeatMs >= 70) {
+            pressed |= heldDirs;
+            g_lastRepeatMs = nowMs;
+        }
+    } else {
+        g_holdDirMask = 0;
+    }
 
     if (pressed & ORBIS_PAD_BUTTON_OPTIONS) { g_running = false; return; }
 
