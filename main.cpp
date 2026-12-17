@@ -48,12 +48,14 @@ static const int PIC_W = 1920;
 static const int PIC_H = 1080;
 static const size_t MAX_IMAGE_FILE_SIZE = 16 * 1024 * 1024;
 
-static const char* FAV_FILE_PATH = "/data/nexora_favorites.txt";
-static const char* CONFIG_FILE_PATH = "/data/nexora_config.txt";
-static const char* CUSTOM_ICONS_DIR = "/data/nexora_icons";
-static const char* CUSTOM_PICS_DIR = "/data/nexora_pics";
-static const char* ICON_BACKUP_DIR = "/data/nexora_icon_backups";
-static const char* SAVE_BACKUP_INTERNAL = "/data/nexora_saves";
+static const char* NEXORA_ROOT_DIR = "/data/NEXORA";
+static const char* FAV_FILE_PATH = "/data/NEXORA/favorites.txt";
+static const char* CONFIG_FILE_PATH = "/data/NEXORA/config.txt";
+static const char* CUSTOM_ICONS_DIR = "/data/NEXORA/icons";
+static const char* CUSTOM_PICS_DIR = "/data/NEXORA/pics";
+static const char* ICON_BACKUP_DIR = "/data/NEXORA/icon_backups";
+static const char* SAVE_BACKUP_INTERNAL = "/data/NEXORA/saves";
+static const char* NEXORA_PKGS_DIR = "/data/NEXORA/pkgs";
 static const char* SAVE_BACKUP_USB = "/mnt/usb0/nexora_saves";
 
 enum AppScreen {
@@ -158,7 +160,7 @@ static int g_webListenFd = -1;
 static bool g_webRunning = false;
 static char g_ps4IpStr[32] = "0.0.0.0";
 static char g_webLastEvent[96] = "READY";
-static const char* WEB_UPLOAD_DIR = "/data/nexora_uploads";
+static const char* WEB_UPLOAD_DIR = "/data/NEXORA/uploads";
 
 // System info cache
 static int g_cpuTempC = -1, g_socTempC = -1;
@@ -1570,6 +1572,15 @@ typedef int (*HttpGetStatusFn)(int reqId, int* statusCode);
 typedef int (*HttpGetContentLenFn)(int reqId, int* result, uint64_t* contentLength);
 typedef int (*HttpReadDataFn)(int reqId, void* data, size_t size);
 typedef int (*HttpDeleteIdFn)(int id);
+typedef int (*HttpSetAutoRedirFn)(int id, int isEnable);
+typedef int (*HttpsDisableOptFn)(int id, uint32_t sslFlags);
+typedef int (*HttpsSslCbFn)(int libsslId, unsigned int verifyErr, void* const sslCert[], int certNum, void* userArg);
+typedef int (*HttpsSetSslCbFn)(int id, HttpsSslCbFn cb, void* userArg);
+
+static int nexoraAllowSslCb(int libsslId, unsigned int verifyErr, void* const sslCert[], int certNum, void* userArg) {
+    (void)libsslId; (void)verifyErr; (void)sslCert; (void)certNum; (void)userArg;
+    return 0; // Allow modern HTTPS certs whose root CA is missing on older PS4 firmwares
+}
 
 // Live download progress state (polled by Web Panel /api/status)
 static bool g_dlActive = false;
@@ -1661,6 +1672,14 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TEMPLATE ERR");
         return tpl;
     }
+    // Fix 0x80431068 (SSL certificate/redirect failure on older PS4 root CA stores)
+    void *sRedir = nullptr, *sDisSsl = nullptr, *sSslCb = nullptr;
+    sceKernelDlsym(httpMod, "sceHttpSetAutoRedirect", &sRedir);
+    sceKernelDlsym(httpMod, "sceHttpsDisableOption", &sDisSsl);
+    sceKernelDlsym(httpMod, "sceHttpsSetSslCallback", &sSslCb);
+    if (sRedir) ((HttpSetAutoRedirFn)sRedir)(tpl, 1);
+    if (sDisSsl) ((HttpsDisableOptFn)sDisSsl)(tpl, 0x3F);
+    if (sSslCb) ((HttpsSetSslCbFn)sSslCb)(tpl, nexoraAllowSslCb, nullptr);
     int conn = ((HttpCreateConnFn)sConn)(tpl, url, 1);
     if (conn < 0) {
         if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
@@ -1805,9 +1824,9 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
     }
 
     bool isPkg = isPkgFileName(fname);
-    if (!isPkg) mkdirRecursive(WEB_UPLOAD_DIR);
+    mkdirRecursive(isPkg ? NEXORA_PKGS_DIR : WEB_UPLOAD_DIR);
     char destPath[512];
-    snprintf(destPath, sizeof(destPath), "%s/%s", isPkg ? "/data" : WEB_UPLOAD_DIR, fname);
+    snprintf(destPath, sizeof(destPath), "%s/%s", isPkg ? NEXORA_PKGS_DIR : WEB_UPLOAD_DIR, fname);
 
     int outFd = open(destPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (outFd < 0) {
@@ -1826,8 +1845,10 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
         }
     }
 
-    static char chunk[32768];
+    // 256 KB streaming buffer with 64-bit counter (supports files up to 200 GB+)
+    static char chunk[262144];
     int zeroRetries = 0;
+    int writeErr = 0;
     while (contentLen < 0 || written < contentLen) {
         size_t toRead = sizeof(chunk);
         if (contentLen >= 0) {
@@ -1837,15 +1858,23 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
         }
         ssize_t n = recv(cfd, chunk, toRead, 0);
         if (n > 0) {
-            write(outFd, chunk, (size_t)n);
+            ssize_t w = write(outFd, chunk, (size_t)n);
+            if (w != n) { writeErr = errno; break; }
             written += n;
             zeroRetries = 0;
         } else if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
-            if (++zeroRetries > 20) break;
+            if (++zeroRetries > 120) break;
             SDL_Delay(5);
         } else {
             break;
         }
+    }
+    if (writeErr != 0) {
+        close(outFd);
+        char err[160];
+        int el = snprintf(err, sizeof(err), "{\"ok\":false,\"error\":\"write failed errno=%d (disk full?)\"}", writeErr);
+        sendHttpResponse(cfd, "507 Insufficient Storage", "application/json", err, (size_t)el);
+        return;
     }
     fsync(outFd);
     close(outFd);
@@ -1873,8 +1902,10 @@ static void pollWebServer() {
     int fl = fcntl(cfd, F_GETFL, 0);
     if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
     struct timeval tv;
-    tv.tv_sec = 15; tv.tv_usec = 0;
+    tv.tv_sec = 120; tv.tv_usec = 0;
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int rcvBuf = 512 * 1024;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
     static char req[16384];
     ssize_t n = 0;
@@ -1924,7 +1955,8 @@ static void pollWebServer() {
         sanitizeUploadName(fname);
         if (!isPkgFileName(fname)) strncat(fname, ".pkg", sizeof(fname) - strlen(fname) - 1);
         char dest[512];
-        snprintf(dest, sizeof(dest), "/data/%s", fname);
+        mkdirRecursive(NEXORA_PKGS_DIR);
+        snprintf(dest, sizeof(dest), "%s/%s", NEXORA_PKGS_DIR, fname);
         uint64_t dlBytes = 0;
         const char* dlStage = "unknown";
         int dret = downloadUrlToFile(url, dest, &dlBytes, &dlStage);
@@ -1974,6 +2006,7 @@ static void pollWebServer() {
         static char json[8192];
         size_t pos = 0; bool first = true;
         pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
+        appendPkgJsonDir(NEXORA_PKGS_DIR, json, sizeof(json), &pos, &first);
         appendPkgJsonDir("/data", json, sizeof(json), &pos, &first);
         appendPkgJsonDir("/mnt/usb0", json, sizeof(json), &pos, &first);
         pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
@@ -2034,7 +2067,7 @@ static void pollWebServer() {
 
             "<div class=card><h2>Upload File to PS4 (Real Progress)</h2>"
             "<input type=file id=f>"
-            "<button class=g style=width:100% onclick=up()>UPLOAD (.PKG &rarr; /data | IMG &rarr; /data/nexora_uploads)</button>"
+            "<button class=g style=width:100% onclick=up()>UPLOAD (200GB OK &middot; /data/NEXORA/)</button>"
             "<div class=barWrap><div class=bar id=b_up></div></div>"
             "<div class=barText><span id=t_up_stage>Ready</span><span id=t_up_pct>0%</span></div></div>"
 
@@ -2868,6 +2901,13 @@ int main(int argc, char* argv[]) {
     if (!g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, 0);
     if (!g_renderer) cleanExitToHome();
 
+    mkdirRecursive(NEXORA_ROOT_DIR);
+    mkdirRecursive(CUSTOM_ICONS_DIR);
+    mkdirRecursive(CUSTOM_PICS_DIR);
+    mkdirRecursive(ICON_BACKUP_DIR);
+    mkdirRecursive(SAVE_BACKUP_INTERNAL);
+    mkdirRecursive(WEB_UPLOAD_DIR);
+    mkdirRecursive(NEXORA_PKGS_DIR);
     loadConfig();
     // Web Panel starts on demand (L2 in SYSTEM INFO) so startup stays 100% safe
     scanAllGames();
