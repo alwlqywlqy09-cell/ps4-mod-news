@@ -1396,7 +1396,23 @@ static int installPkgFile(const char* pkgPath) {
 typedef int (*NetCtlInitFn)(void);
 typedef int (*NetCtlGetInfoFn)(int code, void* info);
 
+typedef int (*NetInitFn)(void);
+static bool g_netInitDone = false;
+
+static void ensureNetInitialized() {
+    if (g_netInitDone) return;
+    g_netInitDone = true;
+    int netMod = sceKernelLoadStartModule("/system/common/lib/libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (netMod < 0) netMod = sceKernelLoadStartModule("libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (netMod >= 0) {
+        void* symNetInit = nullptr;
+        sceKernelDlsym(netMod, "sceNetInit", &symNetInit);
+        if (symNetInit) ((NetInitFn)symNetInit)();
+    }
+}
+
 static void refreshPs4IpAddress() {
+    ensureNetInitialized();
     int mod = sceKernelLoadStartModule("/system/common/lib/libSceNetCtl.sprx", 0, nullptr, 0, nullptr, nullptr);
     if (mod < 0) mod = sceKernelLoadStartModule("libSceNetCtl.sprx", 0, nullptr, 0, nullptr, nullptr);
     if (mod < 0) return;
@@ -1405,11 +1421,13 @@ static void refreshPs4IpAddress() {
     sceKernelDlsym(mod, "sceNetCtlGetInfo", &symInfo);
     if (symInit) ((NetCtlInitFn)symInit)();
     if (symInfo) {
-        char infoBuf[64];
+        uint8_t infoBuf[256];
         memset(infoBuf, 0, sizeof(infoBuf));
         // 14 = SCE_NET_CTL_INFO_IP_ADDRESS
-        if (((NetCtlGetInfoFn)symInfo)(14, infoBuf) == 0 && infoBuf[0] != '\0') {
-            snprintf(g_ps4IpStr, sizeof(g_ps4IpStr), "%s", infoBuf);
+        int rc = ((NetCtlGetInfoFn)symInfo)(14, infoBuf);
+        if (rc == 0 && infoBuf[0] != 0) {
+            infoBuf[sizeof(infoBuf) - 1] = 0;
+            snprintf(g_ps4IpStr, sizeof(g_ps4IpStr), "%s", (const char*)infoBuf);
         }
     }
 }
@@ -2028,7 +2046,7 @@ static void renderHome() {
     char webBuf[96];
     if (g_webRunning && strcmp(g_ps4IpStr, "0.0.0.0") != 0) snprintf(webBuf, sizeof(webBuf), "WEB PANEL: http://%s:%d  |  FAN: %dC", g_ps4IpStr, WEB_PORT, g_fanTargetC);
     else if (g_webRunning) snprintf(webBuf, sizeof(webBuf), "WEB PANEL: PORT %d (NO IP)  |  FAN: %dC", WEB_PORT, g_fanTargetC);
-    else snprintf(webBuf, sizeof(webBuf), "WEB PANEL: OFF (L2 IN SYS INFO)  |  FAN: %dC", g_fanTargetC);
+    else snprintf(webBuf, sizeof(webBuf), "WEB: PRESS L2 IN SYS INFO  |  FAN: %dC", g_fanTargetC);
     drawText(webBuf, 95, 878, 2, t.accR, t.accG, t.accB);
 
     renderFooter("X OPEN   TRI RESUME LAST   SQ THEME   R3 BACKUP ALL   R1 RESCAN   OPTIONS EXIT");
@@ -2462,8 +2480,7 @@ int main(int argc, char* argv[]) {
     if (!g_renderer) cleanExitToHome();
 
     loadConfig();
-    if (g_fanTargetC != 79) applyFanThreshold(g_fanTargetC, false);
-    startWebServer();
+    // Web Panel starts on demand (L2 in SYSTEM INFO) so startup stays 100% safe
     scanAllGames();
     refreshSystemStats(true);
 
