@@ -1,462 +1,714 @@
-#include <time.h>
 #include <SDL2/SDL.h>
-#include <algorithm>
-#include <cstdio>
-#include <cstring>
-#include <string>
+#include <orbis/UserService.h>
+#include <orbis/Pad.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <dirent.h>
 
-static const int W = 1920, H = 1080;
+// ============================================================
+// Constants & Data Structures
+// ============================================================
+static const int SCREEN_W = 1920;
+static const int SCREEN_H = 1080;
+static const int MAX_GAMES = 256;
+static const int VISIBLE_ROWS = 9;
+static const char* FAV_FILE = "/data/nexora_favorites.txt";
 
-static SDL_Color BG = {8, 12, 24, 255};
-static SDL_Color PANEL = {17, 25, 43, 255};
-static SDL_Color PANEL2 = {23, 34, 57, 255};
-
-static SDL_Color CYAN = {48, 214, 235, 255};
-static SDL_Color WHITE = {235, 243, 255, 255};
-static SDL_Color MUTED = {130, 151, 178, 255};
-static SDL_Color GREEN = {80, 220, 160, 255};
-static SDL_Color ORANGE = {255, 181, 85, 255};
-
-static int page = 0;
-static int selected = 0;
-static int theme = 0;
-
-static bool running = true;
-static bool showHelp = true;
-
-static SDL_Window* win = nullptr;
-static SDL_Renderer* ren = nullptr;
-
-static const unsigned char font[36][7] = {
-    {14,17,19,21,25,17,14},
-    {4,12,4,4,4,4,14},
-    {14,17,1,2,4,8,31},
-    {30,1,1,14,1,1,30},
-    {2,6,10,18,31,2,2},
-    {31,16,16,30,1,1,30},
-    {6,8,16,30,17,17,14},
-    {31,1,2,4,8,8,8},
-    {14,17,17,14,17,17,14},
-    {14,17,17,15,1,2,12},
-
-    {14,17,17,31,17,17,17},
-    {30,17,17,30,17,17,30},
-    {14,17,16,16,16,17,14},
-    {30,17,17,17,17,17,30},
-    {31,16,16,30,16,16,31},
-    {31,16,16,30,16,16,16},
-    {14,17,16,23,17,17,15},
-    {17,17,17,31,17,17,17},
-    {14,4,4,4,4,4,14},
-    {7,2,2,2,2,18,12},
-
-    {17,18,20,24,20,18,17},
-    {16,16,16,16,16,16,31},
-    {17,27,21,21,17,17,17},
-    {17,25,21,19,17,17,17},
-    {14,17,17,17,17,17,14},
-    {30,17,17,30,16,16,16},
-    {14,17,17,17,21,18,13},
-    {30,17,17,30,20,18,17},
-    {15,16,16,14,1,1,30},
-    {31,4,4,4,4,4,4},
-
-    {17,17,17,17,17,17,14},
-    {17,17,17,17,17,10,4},
-    {17,17,17,21,21,21,10},
-    {17,17,10,4,10,17,17},
-    {17,17,10,4,4,4,4},
-    {31,1,2,4,8,16,31}
+enum Screen {
+    SCR_HOME = 0,
+    SCR_LIBRARY = 1,
+    SCR_FAVORITES = 2,
+    SCR_SYSTEM = 3
 };
 
-static int glyph(char c) {
-    if (c >= '0' && c <= '9')
-        return c - '0';
+struct GameEntry {
+    char titleId[16];
+    char title[64];
+    char version[16];
+    char category[8];
+    char sourcePath[128];
+    bool favorite;
+};
 
-    if (c >= 'A' && c <= 'Z')
-        return 10 + c - 'A';
+static GameEntry g_games[MAX_GAMES];
+static int g_gameCount = 0;
+static int g_favIndices[MAX_GAMES];
+static int g_favCount = 0;
+static char g_lastScanSource[64] = "NONE";
+static int g_scannedDirs = 0;
 
-    if (c >= 'a' && c <= 'z')
-        return 10 + c - 'a';
+// ============================================================
+// 5x7 Crisp Bitmap Font (A-Z, 0-9, Punctuation)
+// ============================================================
+static void getGlyph5x7(char c, uint8_t out[7]) {
+    for (int i = 0; i < 7; ++i) out[i] = 0;
+    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
 
-    return -1;
+    switch (c) {
+        case 'A': out[0]=0x0E; out[1]=0x11; out[2]=0x11; out[3]=0x1F; out[4]=0x11; out[5]=0x11; out[6]=0x11; break;
+        case 'B': out[0]=0x1E; out[1]=0x11; out[2]=0x11; out[3]=0x1E; out[4]=0x11; out[5]=0x11; out[6]=0x1E; break;
+        case 'C': out[0]=0x0E; out[1]=0x11; out[2]=0x10; out[3]=0x10; out[4]=0x10; out[5]=0x11; out[6]=0x0E; break;
+        case 'D': out[0]=0x1C; out[1]=0x12; out[2]=0x11; out[3]=0x11; out[4]=0x11; out[5]=0x12; out[6]=0x1C; break;
+        case 'E': out[0]=0x1F; out[1]=0x10; out[2]=0x10; out[3]=0x1E; out[4]=0x10; out[5]=0x10; out[6]=0x1F; break;
+        case 'F': out[0]=0x1F; out[1]=0x10; out[2]=0x10; out[3]=0x1E; out[4]=0x10; out[5]=0x10; out[6]=0x10; break;
+        case 'G': out[0]=0x0E; out[1]=0x11; out[2]=0x10; out[3]=0x17; out[4]=0x11; out[5]=0x11; out[6]=0x0F; break;
+        case 'H': out[0]=0x11; out[1]=0x11; out[2]=0x11; out[3]=0x1F; out[4]=0x11; out[5]=0x11; out[6]=0x11; break;
+        case 'I': out[0]=0x0E; out[1]=0x04; out[2]=0x04; out[3]=0x04; out[4]=0x04; out[5]=0x04; out[6]=0x0E; break;
+        case 'J': out[0]=0x07; out[1]=0x02; out[2]=0x02; out[3]=0x02; out[4]=0x12; out[5]=0x12; out[6]=0x0C; break;
+        case 'K': out[0]=0x11; out[1]=0x12; out[2]=0x14; out[3]=0x18; out[4]=0x14; out[5]=0x12; out[6]=0x11; break;
+        case 'L': out[0]=0x10; out[1]=0x10; out[2]=0x10; out[3]=0x10; out[4]=0x10; out[5]=0x10; out[6]=0x1F; break;
+        case 'M': out[0]=0x11; out[1]=0x1B; out[2]=0x15; out[3]=0x15; out[4]=0x11; out[5]=0x11; out[6]=0x11; break;
+        case 'N': out[0]=0x11; out[1]=0x19; out[2]=0x15; out[3]=0x13; out[4]=0x11; out[5]=0x11; out[6]=0x11; break;
+        case 'O': out[0]=0x0E; out[1]=0x11; out[2]=0x11; out[3]=0x11; out[4]=0x11; out[5]=0x11; out[6]=0x0E; break;
+        case 'P': out[0]=0x1E; out[1]=0x11; out[2]=0x11; out[3]=0x1E; out[4]=0x10; out[5]=0x10; out[6]=0x10; break;
+        case 'Q': out[0]=0x0E; out[1]=0x11; out[2]=0x11; out[3]=0x11; out[4]=0x15; out[5]=0x12; out[6]=0x0D; break;
+        case 'R': out[0]=0x1E; out[1]=0x11; out[2]=0x11; out[3]=0x1E; out[4]=0x14; out[5]=0x12; out[6]=0x11; break;
+        case 'S': out[0]=0x0F; out[1]=0x10; out[2]=0x10; out[3]=0x0E; out[4]=0x01; out[5]=0x01; out[6]=0x1E; break;
+        case 'T': out[0]=0x1F; out[1]=0x04; out[2]=0x04; out[3]=0x04; out[4]=0x04; out[5]=0x04; out[6]=0x04; break;
+        case 'U': out[0]=0x11; out[1]=0x11; out[2]=0x11; out[3]=0x11; out[4]=0x11; out[5]=0x11; out[6]=0x0E; break;
+        case 'V': out[0]=0x11; out[1]=0x11; out[2]=0x11; out[3]=0x11; out[4]=0x11; out[5]=0x0A; out[6]=0x04; break;
+        case 'W': out[0]=0x11; out[1]=0x11; out[2]=0x11; out[3]=0x15; out[4]=0x15; out[5]=0x1B; out[6]=0x11; break;
+        case 'X': out[0]=0x11; out[1]=0x11; out[2]=0x0A; out[3]=0x04; out[4]=0x0A; out[5]=0x11; out[6]=0x11; break;
+        case 'Y': out[0]=0x11; out[1]=0x11; out[2]=0x0A; out[3]=0x04; out[4]=0x04; out[5]=0x04; out[6]=0x04; break;
+        case 'Z': out[0]=0x1F; out[1]=0x01; out[2]=0x02; out[3]=0x04; out[4]=0x08; out[5]=0x10; out[6]=0x1F; break;
+        case '0': out[0]=0x0E; out[1]=0x11; out[2]=0x13; out[3]=0x15; out[4]=0x19; out[5]=0x11; out[6]=0x0E; break;
+        case '1': out[0]=0x04; out[1]=0x0C; out[2]=0x04; out[3]=0x04; out[4]=0x04; out[5]=0x04; out[6]=0x0E; break;
+        case '2': out[0]=0x0E; out[1]=0x11; out[2]=0x01; out[3]=0x02; out[4]=0x04; out[5]=0x08; out[6]=0x1F; break;
+        case '3': out[0]=0x1F; out[1]=0x02; out[2]=0x04; out[3]=0x02; out[4]=0x01; out[5]=0x11; out[6]=0x0E; break;
+        case '4': out[0]=0x02; out[1]=0x06; out[2]=0x0A; out[3]=0x12; out[4]=0x1F; out[5]=0x02; out[6]=0x02; break;
+        case '5': out[0]=0x1F; out[1]=0x10; out[2]=0x1E; out[3]=0x01; out[4]=0x01; out[5]=0x11; out[6]=0x0E; break;
+        case '6': out[0]=0x06; out[1]=0x08; out[2]=0x10; out[3]=0x1E; out[4]=0x11; out[5]=0x11; out[6]=0x0E; break;
+        case '7': out[0]=0x1F; out[1]=0x01; out[2]=0x02; out[3]=0x04; out[4]=0x08; out[5]=0x08; out[6]=0x08; break;
+        case '8': out[0]=0x0E; out[1]=0x11; out[2]=0x11; out[3]=0x0E; out[4]=0x11; out[5]=0x11; out[6]=0x0E; break;
+        case '9': out[0]=0x0E; out[1]=0x11; out[2]=0x11; out[3]=0x0F; out[4]=0x01; out[5]=0x02; out[6]=0x0C; break;
+        case ':': out[0]=0x00; out[1]=0x04; out[2]=0x04; out[3]=0x00; out[4]=0x04; out[5]=0x04; out[6]=0x00; break;
+        case '.': out[0]=0x00; out[1]=0x00; out[2]=0x00; out[3]=0x00; out[4]=0x00; out[5]=0x0C; out[6]=0x0C; break;
+        case ',': out[0]=0x00; out[1]=0x00; out[2]=0x00; out[3]=0x00; out[4]=0x04; out[5]=0x04; out[6]=0x08; break;
+        case '-': out[0]=0x00; out[1]=0x00; out[2]=0x00; out[3]=0x1F; out[4]=0x00; out[5]=0x00; out[6]=0x00; break;
+        case '_': out[0]=0x00; out[1]=0x00; out[2]=0x00; out[3]=0x00; out[4]=0x00; out[5]=0x00; out[6]=0x1F; break;
+        case '/': out[0]=0x01; out[1]=0x02; out[2]=0x02; out[3]=0x04; out[4]=0x08; out[5]=0x08; out[6]=0x10; break;
+        case '+': out[0]=0x00; out[1]=0x04; out[2]=0x04; out[3]=0x1F; out[4]=0x04; out[5]=0x04; out[6]=0x00; break;
+        case '*': out[0]=0x00; out[1]=0x15; out[2]=0x0E; out[3]=0x1F; out[4]=0x0E; out[5]=0x15; out[6]=0x00; break;
+        case '!': out[0]=0x04; out[1]=0x04; out[2]=0x04; out[3]=0x04; out[4]=0x04; out[5]=0x00; out[6]=0x04; break;
+        case '?': out[0]=0x0E; out[1]=0x11; out[2]=0x01; out[3]=0x02; out[4]=0x04; out[5]=0x00; out[6]=0x04; break;
+        case '[': out[0]=0x0E; out[1]=0x08; out[2]=0x08; out[3]=0x08; out[4]=0x08; out[5]=0x08; out[6]=0x0E; break;
+        case ']': out[0]=0x0E; out[1]=0x02; out[2]=0x02; out[3]=0x02; out[4]=0x02; out[5]=0x02; out[6]=0x0E; break;
+        case '(': out[0]=0x02; out[1]=0x04; out[2]=0x08; out[3]=0x08; out[4]=0x08; out[5]=0x04; out[6]=0x02; break;
+        case ')': out[0]=0x08; out[1]=0x04; out[2]=0x02; out[3]=0x02; out[4]=0x02; out[5]=0x04; out[6]=0x08; break;
+        case '>': out[0]=0x08; out[1]=0x04; out[2]=0x02; out[3]=0x01; out[4]=0x02; out[5]=0x04; out[6]=0x08; break;
+        case '&': out[0]=0x0C; out[1]=0x12; out[2]=0x14; out[3]=0x08; out[4]=0x15; out[5]=0x12; out[6]=0x0D; break;
+        default: break;
+    }
 }
 
-static void color(SDL_Color c) {
-    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
-}
-
-static void rect(int x, int y, int w, int h,
-                 SDL_Color c, int radius = 0) {
-    (void)radius;
-    color(c);
-    SDL_Rect r{x, y, w, h};
-    SDL_RenderFillRect(ren, &r);
-}
-
-static void outline(int x, int y, int w, int h, SDL_Color c) {
-    color(c);
-    SDL_Rect r{x, y, w, h};
-    SDL_RenderDrawRect(ren, &r);
-}
-
-static void text(const std::string& s, int x, int y,
-                 int scale, SDL_Color c) {
-    color(c);
-
-    for (char ch : s) {
-        if (ch == ' ') {
-            x += 4 * scale;
-            continue;
-        }
-
-        int g = glyph(ch);
-
-        if (g >= 0) {
-            for (int row = 0; row < 7; row++) {
-                for (int col = 0; col < 5; col++) {
-                    if (font[g][row] & (1 << (4 - col))) {
-                        SDL_Rect p{
-                            x + col * scale,
-                            y + row * scale,
-                            scale,
-                            scale
-                        };
-
-                        SDL_RenderFillRect(ren, &p);
+static void drawText(SDL_Renderer* r, const char* text, int x, int y, int scale, uint8_t cr, uint8_t cg, uint8_t cb) {
+    if (!text) return;
+    SDL_SetRenderDrawColor(r, cr, cg, cb, 255);
+    int cx = x;
+    for (int i = 0; text[i] != '\0'; ++i) {
+        if (text[i] != ' ') {
+            uint8_t g[7];
+            getGlyph5x7(text[i], g);
+            for (int row = 0; row < 7; ++row) {
+                for (int col = 0; col < 5; ++col) {
+                    if (g[row] & (1 << (4 - col))) {
+                        SDL_Rect px = { cx + col * scale, y + row * scale, scale, scale };
+                        SDL_RenderFillRect(r, &px);
                     }
                 }
             }
         }
-
-        x += 6 * scale;
+        cx += 6 * scale;
     }
 }
 
-static void panel(int x, int y, int w, int h) {
-    rect(x, y, w, h, PANEL);
-    outline(x, y, w, h, {39, 57, 83, 255});
+static void drawTextMax(SDL_Renderer* r, const char* text, int x, int y, int scale, int maxChars, uint8_t cr, uint8_t cg, uint8_t cb) {
+    char buf[80];
+    int n = 0;
+    while (text && text[n] != '\0' && n < maxChars && n < 76) {
+        buf[n] = text[n];
+        ++n;
+    }
+    if (text && text[n] != '\0' && maxChars > 3) {
+        buf[maxChars - 3] = '.';
+        buf[maxChars - 2] = '.';
+        buf[maxChars - 1] = '.';
+        buf[maxChars] = '\0';
+    } else {
+        buf[n] = '\0';
+    }
+    drawText(r, buf, x, y, scale, cr, cg, cb);
 }
 
-static void header(const char* subtitle) {
-    rect(0, 0, W, H, BG);
-    rect(0, 0, W, 8, CYAN);
-
-    text("NEXORA", 72, 48, 7, WHITE);
-    text("GAME STUDIO", 350, 62, 3, CYAN);
-    text(subtitle, 72, 132, 3, MUTED);
-
-    rect(72, 174, 1776, 2, {39, 57, 83, 255});
-    rect(72, 1000, 1776, 2, {39, 57, 83, 255});
-
-    text("NEXORA HOMEBREW / PS4", 72, 1020, 2, MUTED);
-    text("X SELECT     O BACK     OPTIONS EXIT",
-         1320, 1020, 2, MUTED);
+static void fillRect(SDL_Renderer* r, int x, int y, int w, int h, uint8_t cr, uint8_t cg, uint8_t cb) {
+    SDL_Rect rc = { x, y, w, h };
+    SDL_SetRenderDrawColor(r, cr, cg, cb, 255);
+    SDL_RenderFillRect(r, &rc);
 }
 
-static void card(int x, int y, int w, int h,
-                 const char* tag,
-                 const char* title,
-                 const char* desc,
-                 bool active) {
-
-    panel(x, y, w, h);
-
-    if (active)
-        rect(x, y, 7, h, CYAN);
-
-    text(tag, x + 28, y + 25, 2, CYAN);
-    text(title, x + 28, y + 68, 4, WHITE);
-    text(desc, x + 28, y + 120, 2, MUTED);
-}
-
-static void dashboard() {
-    header("YOUR CONSOLE COMPANION");
-
-    text("WELCOME BACK", 78, 220, 3, MUTED);
-    text("YOUR GAMES. YOUR SPACE.", 78, 270, 6, WHITE);
-
-    text("A clean home for your PS4 library and tools.",
-         80, 330, 2, MUTED);
-
-    card(78, 420, 535, 210,
-         "01 / LIBRARY",
-         "GAME LIBRARY",
-         "Browse and organize your collection",
-         selected == 0);
-
-    card(640, 420, 535, 210,
-         "02 / FAVORITES",
-         "FAVORITES",
-         "Keep your preferred titles close",
-         selected == 1);
-
-    card(1202, 420, 640, 210,
-         "03 / SYSTEM",
-         "SYSTEM INFO",
-         "View app and runtime information",
-         selected == 2);
-
-    panel(78, 680, 1764, 220);
-
-    text("QUICK STATUS", 110, 710, 3, CYAN);
-
-    text("APPLICATION", 110, 770, 2, MUTED);
-    text("NEXORA GAME STUDIO", 110, 810, 3, WHITE);
-
-    text("MODE", 690, 770, 2, MUTED);
-    text("OFFLINE FIRST", 690, 810, 3, GREEN);
-
-    text("CONTROLLER", 1180, 770, 2, MUTED);
-    text("DUALSHOCK 4 / SDL INPUT", 1180, 810, 3, WHITE);
-}
-
-static const char* games[] = {
-    "GAME LIBRARY DEMO",
-    "ADD YOUR OWN TITLES",
-    "LOCAL COLLECTION",
-    "FAVORITE GAMES"
-};
-
-static void library() {
-    header("LIBRARY / LOCAL CATALOG");
-
-    text("YOUR COLLECTION", 80, 220, 4, WHITE);
-
-    text("This starter build does not scan protected PS4 system databases.",
-         80, 270, 2, MUTED);
-
-    for (int i = 0; i < 4; i++) {
-        int y = 340 + i * 135;
-
-        panel(80, y, 1760, 105);
-
-        rect(100, y + 18, 70, 70,
-             i == selected ? CYAN : PANEL2);
-
-        text(i == selected ? ">" : " ",
-             125, y + 43, 3, BG);
-
-        text(games[i], 210, y + 28, 3,
-             i == selected ? CYAN : WHITE);
-
-        text(
-            i == 0
-                ? "Sample entry / no game files changed"
-                : "Catalog feature placeholder",
-            210, y + 68, 2, MUTED
-        );
+static void strokeRect(SDL_Renderer* r, int x, int y, int w, int h, int thickness, uint8_t cr, uint8_t cg, uint8_t cb) {
+    SDL_SetRenderDrawColor(r, cr, cg, cb, 255);
+    for (int i = 0; i < thickness; ++i) {
+        SDL_Rect rc = { x + i, y + i, w - 2 * i, h - 2 * i };
+        SDL_RenderDrawRect(r, &rc);
     }
 }
 
-static void favorites() {
-    header("FAVORITES / PERSONAL SHORTLIST");
-
-    text("YOUR FAVORITES", 80, 230, 4, WHITE);
-
-    panel(80, 320, 1760, 360);
-
-    text("NO FAVORITES YET", 130, 390, 4, CYAN);
-
-    text("The first version provides the interface and navigation.",
-         130, 465, 2, MUTED);
-
-    text("A future update can add a user-managed local catalog.",
-         130, 510, 2, MUTED);
+// ============================================================
+// Favorites Storage
+// ============================================================
+static void rebuildFavList() {
+    g_favCount = 0;
+    for (int i = 0; i < g_gameCount; ++i) {
+        if (g_games[i].favorite) {
+            g_favIndices[g_favCount++] = i;
+        }
+    }
 }
 
-static void systemInfo() {
-    header("SYSTEM / APPLICATION INFORMATION");
-
-    panel(80, 230, 1760, 570);
-
-    text("NEXORA GAME STUDIO", 130, 290, 5, WHITE);
-
-    text("VERSION", 130, 410, 2, MUTED);
-    text("0.1.0 / FOUNDATION BUILD", 130, 450, 3, CYAN);
-
-    text("RENDERER", 130, 530, 2, MUTED);
-
-    SDL_RendererInfo info{};
-    SDL_GetRendererInfo(ren, &info);
-
-    text(info.name ? info.name : "SDL RENDERER",
-         130, 570, 3, WHITE);
-
-    text("DISPLAY", 1000, 410, 2, MUTED);
-    text("1920 X 1080 TARGET", 1000, 450, 3, WHITE);
-
-    text("NETWORK", 1000, 530, 2, MUTED);
-    text("NOT REQUIRED", 1000, 570, 3, GREEN);
+static void loadFavorites() {
+    FILE* f = fopen(FAV_FILE, "r");
+    if (!f) return;
+    char line[64];
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ')) {
+            line[--len] = '\0';
+        }
+        if (len == 0) continue;
+        for (int i = 0; i < g_gameCount; ++i) {
+            if (strcmp(g_games[i].titleId, line) == 0) {
+                g_games[i].favorite = true;
+            }
+        }
+    }
+    fclose(f);
+    rebuildFavList();
 }
 
-static void settings() {
-    header("SETTINGS / DISPLAY");
-
-    text("APPEARANCE", 90, 250, 4, WHITE);
-
-    panel(80, 330, 1760, 130);
-
-    text("ACCENT COLOR", 125, 375, 3, MUTED);
-    text(theme ? "VIOLET" : "NEXORA CYAN",
-         800, 375, 3, CYAN);
-
-    text("PRESS X TO CHANGE THE ACCENT",
-         125, 420, 2, MUTED);
-
-    panel(80, 500, 1760, 130);
-
-    text("NAVIGATION", 125, 545, 3, MUTED);
-    text("DPAD / LEFT STICK / X / O / OPTIONS",
-         800, 545, 2, WHITE);
+static void saveFavorites() {
+    FILE* f = fopen(FAV_FILE, "w");
+    if (!f) return;
+    for (int i = 0; i < g_gameCount; ++i) {
+        if (g_games[i].favorite) {
+            fprintf(f, "%s\n", g_games[i].titleId);
+        }
+    }
+    fclose(f);
 }
 
-int main(int argc, char** argv) {
+// ============================================================
+// Binary PS4 param.sfo Parser
+// ============================================================
+static uint32_t readU32LE(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint16_t readU16LE(const uint8_t* p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static bool parseParamSfo(const char* path, GameEntry* entry) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+
+    uint8_t buf[8192];
+    size_t sz = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+
+    if (sz < 20) return false;
+    if (readU32LE(buf) != 0x46535000u) return false; // "\0PSF"
+
+    uint32_t keyTableStart  = readU32LE(buf + 8);
+    uint32_t dataTableStart = readU32LE(buf + 12);
+    uint32_t entryCount     = readU32LE(buf + 16);
+
+    if (entryCount > 256 || keyTableStart >= sz || dataTableStart >= sz) return false;
+
+    bool foundTitle = false;
+    for (uint32_t i = 0; i < entryCount; ++i) {
+        size_t off = 20 + (size_t)i * 16;
+        if (off + 16 > sz) break;
+
+        uint16_t keyOff  = readU16LE(buf + off);
+        uint16_t dataFmt = readU16LE(buf + off + 2);
+        uint32_t dataLen = readU32LE(buf + off + 4);
+        uint32_t dataOff = readU32LE(buf + off + 12);
+
+        if (keyTableStart + keyOff >= sz) continue;
+        if (dataTableStart + dataOff >= sz) continue;
+
+        const char* key = (const char*)(buf + keyTableStart + keyOff);
+        if (dataFmt == 0x0204 || dataFmt == 0x0004) { // UTF-8 string
+            const char* val = (const char*)(buf + dataTableStart + dataOff);
+            size_t maxAvail = sz - (dataTableStart + dataOff);
+            size_t copyLen = (dataLen < maxAvail) ? dataLen : maxAvail;
+
+            if (strcmp(key, "TITLE") == 0 && copyLen > 0) {
+                size_t dst = 0;
+                for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->title) - 1; ++k) {
+                    char ch = val[k];
+                    if (ch == '\n' || ch == '\r') ch = ' ';
+                    if (ch >= 32 && ch <= 126) entry->title[dst++] = ch;
+                }
+                entry->title[dst] = '\0';
+                foundTitle = (dst > 0);
+            } else if (strcmp(key, "TITLE_ID") == 0 && copyLen > 0) {
+                size_t dst = 0;
+                for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->titleId) - 1; ++k) {
+                    entry->titleId[dst++] = val[k];
+                }
+                entry->titleId[dst] = '\0';
+            } else if (strcmp(key, "APP_VER") == 0 && copyLen > 0) {
+                size_t dst = 0;
+                for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->version) - 1; ++k) {
+                    entry->version[dst++] = val[k];
+                }
+                entry->version[dst] = '\0';
+            } else if (strcmp(key, "CATEGORY") == 0 && copyLen > 0) {
+                size_t dst = 0;
+                for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->category) - 1; ++k) {
+                    entry->category[dst++] = val[k];
+                }
+                entry->category[dst] = '\0';
+            }
+        }
+    }
+    return foundTitle;
+}
+
+static bool hasTitleId(const char* id) {
+    for (int i = 0; i < g_gameCount; ++i) {
+        if (strcmp(g_games[i].titleId, id) == 0) return true;
+    }
+    return false;
+}
+
+static void scanDirectory(const char* basePath, bool hasSceSys) {
+    DIR* d = opendir(basePath);
+    if (!d) return;
+
+    if (strcmp(g_lastScanSource, "NONE") == 0) {
+        snprintf(g_lastScanSource, sizeof(g_lastScanSource), "%s", basePath);
+    }
+
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL && g_gameCount < MAX_GAMES) {
+        const char* name = ent->d_name;
+        if (name[0] == '.') continue;
+        if (strlen(name) < 4) continue;
+
+        g_scannedDirs++;
+        if (hasTitleId(name)) continue;
+
+        char sfoPath[256];
+        if (hasSceSys) {
+            snprintf(sfoPath, sizeof(sfoPath), "%s/%s/sce_sys/param.sfo", basePath, name);
+        } else {
+            snprintf(sfoPath, sizeof(sfoPath), "%s/%s/param.sfo", basePath, name);
+        }
+
+        GameEntry e;
+        memset(&e, 0, sizeof(e));
+        snprintf(e.titleId, sizeof(e.titleId), "%s", name);
+        snprintf(e.title, sizeof(e.title), "%s", name);
+        snprintf(e.version, sizeof(e.version), "01.00");
+        snprintf(e.category, sizeof(e.category), "GD");
+        snprintf(e.sourcePath, sizeof(e.sourcePath), "%s", basePath);
+        e.favorite = false;
+
+        if (parseParamSfo(sfoPath, &e)) {
+            if (!hasTitleId(e.titleId)) {
+                g_games[g_gameCount++] = e;
+            }
+        }
+    }
+    closedir(d);
+}
+
+static void sortGames() {
+    for (int i = 0; i < g_gameCount - 1; ++i) {
+        for (int j = i + 1; j < g_gameCount; ++j) {
+            if (strcmp(g_games[i].title, g_games[j].title) > 0) {
+                GameEntry tmp = g_games[i];
+                g_games[i] = g_games[j];
+                g_games[j] = tmp;
+            }
+        }
+    }
+}
+
+static void scanInstalledGames() {
+    g_gameCount = 0;
+    g_favCount = 0;
+    g_scannedDirs = 0;
+    snprintf(g_lastScanSource, sizeof(g_lastScanSource), "NONE");
+
+    scanDirectory("/user/appmeta", false);
+    scanDirectory("/user/appmeta/external", false);
+    scanDirectory("/user/app", true);
+    scanDirectory("/mnt/ext0/user/app", true);
+
+    sortGames();
+    loadFavorites();
+    rebuildFavList();
+}
+
+// ============================================================
+// Main Application
+// ============================================================
+int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
 
-    if (SDL_Init(
-        SDL_INIT_VIDEO |
-        SDL_INIT_GAMECONTROLLER |
-        SDL_INIT_JOYSTICK
-    ) != 0) {
-        return 1;
+    // Initialize native PS4 User Service & Pad
+    sceUserServiceInitialize(NULL);
+    int32_t userId = 0;
+    sceUserServiceGetInitialUser(&userId);
+    scePadInit();
+    int32_t padHandle = scePadOpen(userId, 0, 0, NULL);
+
+    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+        return -1;
     }
 
-    win = SDL_CreateWindow(
+    SDL_Window* window = SDL_CreateWindow(
         "NEXORA GAME STUDIO",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
-        W,
-        H,
+        SCREEN_W,
+        SCREEN_H,
         SDL_WINDOW_SHOWN
     );
-
-    if (!win) {
+    if (!window) {
         SDL_Quit();
-        return 2;
+        return -1;
     }
 
-    ren = SDL_CreateRenderer(
-        win, -1, SDL_RENDERER_ACCELERATED
-    );
-
-    if (!ren) {
-        ren = SDL_CreateRenderer(
-            win, -1, SDL_RENDERER_SOFTWARE
-        );
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    if (!renderer) {
+        renderer = SDL_CreateRenderer(window, -1, 0);
     }
-
-    if (!ren) {
-        SDL_DestroyWindow(win);
+    if (!renderer) {
+        SDL_DestroyWindow(window);
         SDL_Quit();
-        return 3;
+        return -1;
     }
 
-    SDL_GameController* pad = nullptr;
-
-    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
-        if (SDL_IsGameController(i)) {
-            pad = SDL_GameControllerOpen(i);
-            break;
-        }
+    // Set DualShock 4 lightbar to cyan
+    if (padHandle >= 0) {
+        OrbisPadColor col = { 14, 165, 233, 255 };
+        scePadSetLightBar(padHandle, &col);
     }
+
+    // Perform real scan of installed PS4 games
+    scanInstalledGames();
+
+    Screen screen = SCR_HOME;
+    int homeCursor = 0;
+    int libCursor = 0;
+    int libScroll = 0;
+    int favCursor = 0;
+    int favScroll = 0;
+
+    uint32_t prevButtons = 0;
+    uint32_t lastButtons = 0;
+    uint32_t lastStickMove = 0;
+    bool padConnected = false;
+    bool running = true;
+    char statusMsg[64] = "READY";
+    uint32_t statusTimer = SDL_GetTicks();
+
+    OrbisPadData padData;
+    memset(&padData, 0, sizeof(padData));
 
     while (running) {
-        SDL_Event e;
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_QUIT) running = false;
+        }
 
-        while (SDL_PollEvent(&e)) {
-            if (e.type == SDL_QUIT)
-                running = false;
+        // Native libScePad polling
+        uint32_t pressed = 0;
+        if (padHandle >= 0 && scePadReadState(padHandle, &padData) == 0) {
+            padConnected = (padData.connected != 0);
+            uint32_t curr = padData.buttons;
+            lastButtons = curr;
+            pressed = curr & ~prevButtons;
+            prevButtons = curr;
 
-            if (e.type == SDL_KEYDOWN) {
-                if (e.key.keysym.sym == SDLK_ESCAPE)
-                    running = false;
-
-                if (e.key.keysym.sym == SDLK_RIGHT ||
-                    e.key.keysym.sym == SDLK_DOWN) {
-                    selected = (selected + 1) % 3;
-                }
-
-                if (e.key.keysym.sym == SDLK_LEFT ||
-                    e.key.keysym.sym == SDLK_UP) {
-                    selected = (selected + 2) % 3;
-                }
-
-                if (e.key.keysym.sym == SDLK_RETURN) {
-                    if (page == 0)
-                        page = selected + 1;
-                    else if (page == 4)
-                        theme = !theme;
-                }
-
-                if (e.key.keysym.sym == SDLK_BACKSPACE)
-                    page = 0;
-            }
-
-            if (e.type == SDL_CONTROLLERBUTTONDOWN) {
-                auto b = e.cbutton.button;
-
-                if (b == SDL_CONTROLLER_BUTTON_START) {
-                    running = false;
-                }
-                else if (
-                    b == SDL_CONTROLLER_BUTTON_B ||
-                    b == SDL_CONTROLLER_BUTTON_BACK
-                ) {
-                    page = 0;
-                }
-                else if (
-                    b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ||
-                    b == SDL_CONTROLLER_BUTTON_DPAD_DOWN
-                ) {
-                    selected = (selected + 1) % 4;
-                }
-                else if (
-                    b == SDL_CONTROLLER_BUTTON_DPAD_LEFT ||
-                    b == SDL_CONTROLLER_BUTTON_DPAD_UP
-                ) {
-                    selected = (selected + 3) % 4;
-                }
-                else if (b == SDL_CONTROLLER_BUTTON_A) {
-                    if (page == 0)
-                        page = selected + 1;
-                    else if (page == 4)
-                        theme = !theme;
-                }
+            // Left stick digital mapping with repeat delay
+            uint32_t nowMs = SDL_GetTicks();
+            if (nowMs - lastStickMove > 180) {
+                if (padData.leftStick.x < 70)       { pressed |= ORBIS_PAD_BUTTON_LEFT;  lastStickMove = nowMs; }
+                else if (padData.leftStick.x > 185) { pressed |= ORBIS_PAD_BUTTON_RIGHT; lastStickMove = nowMs; }
+                if (padData.leftStick.y < 70)       { pressed |= ORBIS_PAD_BUTTON_UP;    lastStickMove = nowMs; }
+                else if (padData.leftStick.y > 185) { pressed |= ORBIS_PAD_BUTTON_DOWN;  lastStickMove = nowMs; }
             }
         }
 
-        color(BG);
-        SDL_RenderClear(ren);
-
-        if (page == 0)
-            dashboard();
-        else if (page == 1)
-            library();
-        else if (page == 2)
-            favorites();
-        else if (page == 3)
-            systemInfo();
-        else
-            settings();
-
-        if (theme) {
-            color({175, 110, 255, 255});
-            SDL_Rect r{0, 0, W, 8};
-            SDL_RenderFillRect(ren, &r);
+        // Global Exit (Options)
+        if (pressed & ORBIS_PAD_BUTTON_OPTIONS) {
+            running = false;
         }
 
-        SDL_RenderPresent(ren);
+        // Global Rescan (Square)
+        if (pressed & ORBIS_PAD_BUTTON_SQUARE) {
+            scanInstalledGames();
+            libCursor = 0; libScroll = 0;
+            favCursor = 0; favScroll = 0;
+            snprintf(statusMsg, sizeof(statusMsg), "RESCANNED: %d GAMES", g_gameCount);
+            statusTimer = SDL_GetTicks();
+        }
+
+        // Screen Navigation
+        if (screen == SCR_HOME) {
+            if (pressed & ORBIS_PAD_BUTTON_LEFT)  homeCursor = (homeCursor + 2) % 3;
+            if (pressed & ORBIS_PAD_BUTTON_RIGHT) homeCursor = (homeCursor + 1) % 3;
+            if (pressed & ORBIS_PAD_BUTTON_CROSS) {
+                if (homeCursor == 0) screen = SCR_LIBRARY;
+                else if (homeCursor == 1) screen = SCR_FAVORITES;
+                else if (homeCursor == 2) screen = SCR_SYSTEM;
+            }
+        } else if (screen == SCR_LIBRARY) {
+            if (pressed & ORBIS_PAD_BUTTON_CIRCLE) {
+                screen = SCR_HOME;
+            } else if (g_gameCount > 0) {
+                if (pressed & ORBIS_PAD_BUTTON_UP) {
+                    if (libCursor > 0) libCursor--;
+                    if (libCursor < libScroll) libScroll = libCursor;
+                }
+                if (pressed & ORBIS_PAD_BUTTON_DOWN) {
+                    if (libCursor < g_gameCount - 1) libCursor++;
+                    if (libCursor >= libScroll + VISIBLE_ROWS) libScroll = libCursor - VISIBLE_ROWS + 1;
+                }
+                if ((pressed & ORBIS_PAD_BUTTON_TRIANGLE) || (pressed & ORBIS_PAD_BUTTON_CROSS)) {
+                    g_games[libCursor].favorite = !g_games[libCursor].favorite;
+                    rebuildFavList();
+                    saveFavorites();
+                    snprintf(statusMsg, sizeof(statusMsg), g_games[libCursor].favorite ? "ADDED TO FAVORITES" : "REMOVED FAVORITE");
+                    statusTimer = SDL_GetTicks();
+                }
+            }
+        } else if (screen == SCR_FAVORITES) {
+            if (pressed & ORBIS_PAD_BUTTON_CIRCLE) {
+                screen = SCR_HOME;
+            } else if (g_favCount > 0) {
+                if (pressed & ORBIS_PAD_BUTTON_UP) {
+                    if (favCursor > 0) favCursor--;
+                    if (favCursor < favScroll) favScroll = favCursor;
+                }
+                if (pressed & ORBIS_PAD_BUTTON_DOWN) {
+                    if (favCursor < g_favCount - 1) favCursor++;
+                    if (favCursor >= favScroll + VISIBLE_ROWS) favScroll = favCursor - VISIBLE_ROWS + 1;
+                }
+                if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) {
+                    int idx = g_favIndices[favCursor];
+                    g_games[idx].favorite = false;
+                    rebuildFavList();
+                    saveFavorites();
+                    if (favCursor >= g_favCount && favCursor > 0) favCursor--;
+                    snprintf(statusMsg, sizeof(statusMsg), "REMOVED FAVORITE");
+                    statusTimer = SDL_GetTicks();
+                }
+            }
+        } else if (screen == SCR_SYSTEM) {
+            if (pressed & ORBIS_PAD_BUTTON_CIRCLE) {
+                screen = SCR_HOME;
+            }
+        }
+
+        // Clear status after 3s
+        if (SDL_GetTicks() - statusTimer > 3000) {
+            snprintf(statusMsg, sizeof(statusMsg), "READY");
+        }
+
+        // ============================================================
+        // Render Frame
+        // ============================================================
+        fillRect(renderer, 0, 0, SCREEN_W, SCREEN_H, 10, 15, 28);
+        // Subtle top glow bar
+        fillRect(renderer, 0, 0, SCREEN_W, 6, 56, 189, 248);
+
+        // Header
+        drawText(renderer, "NEXORA GAME STUDIO", 80, 48, 5, 56, 189, 248);
+        drawText(renderer, "YOUR CONSOLE COMPANION", 80, 96, 2, 148, 163, 184);
+
+        char countBadge[48];
+        snprintf(countBadge, sizeof(countBadge), "GAMES: %d   FAV: %d", g_gameCount, g_favCount);
+        drawText(renderer, countBadge, 1420, 62, 3, 226, 232, 240);
+
+        fillRect(renderer, 80, 134, 1760, 2, 30, 41, 59);
+
+        if (screen == SCR_HOME) {
+            drawText(renderer, "WELCOME BACK", 80, 180, 3, 148, 163, 184);
+            drawText(renderer, "YOUR GAMES, YOUR SPACE", 80, 218, 6, 248, 250, 252);
+            drawText(renderer, "NATIVE DUALSHOCK 4 INPUT  |  REAL PARAM.SFO SCANNER", 80, 280, 2, 100, 116, 139);
+
+            const char* cardIdx[3]   = { "01  LIBRARY", "02  FAVORITES", "03  SYSTEM" };
+            const char* cardTitle[3] = { "GAME LIBRARY", "FAVORITES", "SYSTEM INFO" };
+            char cardSub[3][48];
+            snprintf(cardSub[0], sizeof(cardSub[0]), "%d INSTALLED TITLES FOUND", g_gameCount);
+            snprintf(cardSub[1], sizeof(cardSub[1]), "%d STARRED FAVORITE GAMES", g_favCount);
+            snprintf(cardSub[2], sizeof(cardSub[2]), "PAD & STORAGE DIAGNOSTICS");
+
+            for (int i = 0; i < 3; ++i) {
+                int cx = 80 + i * 600;
+                int cy = 350;
+                int cw = 560;
+                int ch = 310;
+                bool active = (homeCursor == i);
+
+                fillRect(renderer, cx, cy, cw, ch, active ? 30 : 19, active ? 41 : 28, active ? 59 : 46);
+                if (active) {
+                    fillRect(renderer, cx, cy, cw, 6, 56, 189, 248);
+                    strokeRect(renderer, cx, cy, cw, ch, 3, 56, 189, 248);
+                } else {
+                    strokeRect(renderer, cx, cy, cw, ch, 2, 45, 58, 82);
+                }
+
+                drawText(renderer, cardIdx[i], cx + 36, cy + 40, 2, 56, 189, 248);
+                drawText(renderer, cardTitle[i], cx + 36, cy + 115, 4, 248, 250, 252);
+                drawText(renderer, cardSub[i], cx + 36, cy + 195, 2, 148, 163, 184);
+            }
+
+            // Quick Status Strip
+            fillRect(renderer, 80, 720, 1760, 185, 19, 28, 46);
+            strokeRect(renderer, 80, 720, 1760, 185, 2, 45, 58, 82);
+
+            drawText(renderer, "QUICK STATUS", 116, 748, 3, 56, 189, 248);
+            drawText(renderer, "APPLICATION", 116, 805, 2, 148, 163, 184);
+            drawText(renderer, "NEXORA GAME STUDIO", 116, 838, 3, 248, 250, 252);
+
+            drawText(renderer, "SCAN SOURCE", 760, 805, 2, 148, 163, 184);
+            drawTextMax(renderer, g_lastScanSource, 760, 838, 3, 22, 52, 211, 153);
+
+            drawText(renderer, "CONTROLLER", 1360, 805, 2, 148, 163, 184);
+            drawText(renderer, padConnected ? "DUALSHOCK 4 CONNECTED" : "NATIVE PAD ACTIVE", 1360, 838, 3, 248, 250, 252);
+        }
+        else if (screen == SCR_LIBRARY || screen == SCR_FAVORITES) {
+            bool isFavView = (screen == SCR_FAVORITES);
+            int total = isFavView ? g_favCount : g_gameCount;
+            int cursor = isFavView ? favCursor : libCursor;
+            int scroll = isFavView ? favScroll : libScroll;
+
+            drawText(renderer, isFavView ? "FAVORITE GAMES" : "GAME LIBRARY", 80, 168, 4, 248, 250, 252);
+
+            char infoLine[80];
+            snprintf(infoLine, sizeof(infoLine), "SHOWING %d TITLES  |  SOURCE: %s", total, g_lastScanSource);
+            drawText(renderer, infoLine, 80, 214, 2, 148, 163, 184);
+
+            // Left List Panel
+            fillRect(renderer, 80, 252, 1080, 668, 19, 28, 46);
+            strokeRect(renderer, 80, 252, 1080, 668, 2, 45, 58, 82);
+
+            if (total == 0) {
+                drawText(renderer, isFavView ? "NO FAVORITE GAMES YET" : "NO READABLE GAMES FOUND", 140, 480, 3, 248, 113, 113);
+                drawText(renderer, isFavView ? "PRESS TRIANGLE OR X IN LIBRARY TO STAR A GAME" : "SANDBOX MAY RESTRICT /USER/APPMETA ON THIS FW", 140, 535, 2, 148, 163, 184);
+                drawText(renderer, "PRESS SQUARE TO RESCAN STORAGE", 140, 580, 2, 56, 189, 248);
+            } else {
+                for (int row = 0; row < VISIBLE_ROWS; ++row) {
+                    int listIdx = scroll + row;
+                    if (listIdx >= total) break;
+                    int gi = isFavView ? g_favIndices[listIdx] : listIdx;
+                    GameEntry* g = &g_games[gi];
+
+                    int ry = 270 + row * 70;
+                    bool sel = (listIdx == cursor);
+                    if (sel) {
+                        fillRect(renderer, 96, ry, 1048, 60, 30, 58, 95);
+                        fillRect(renderer, 96, ry, 6, 60, 56, 189, 248);
+                    }
+                    if (g->favorite) {
+                        drawText(renderer, "*", 116, ry + 20, 3, 251, 191, 36);
+                    }
+                    drawTextMax(renderer, g->title, 152, ry + 18, 3, 30, sel ? 255 : 226, sel ? 255 : 232, sel ? 255 : 240);
+                    drawText(renderer, g->titleId, 860, ry + 20, 2, 56, 189, 248);
+                    drawText(renderer, g->version, 1020, ry + 20, 2, 148, 163, 184);
+                }
+            }
+
+            // Right Details Panel
+            fillRect(renderer, 1200, 252, 640, 668, 19, 28, 46);
+            strokeRect(renderer, 1200, 252, 640, 668, 2, 45, 58, 82);
+            drawText(renderer, "GAME DETAILS", 1240, 290, 3, 56, 189, 248);
+
+            if (total > 0) {
+                int gi = isFavView ? g_favIndices[cursor] : cursor;
+                GameEntry* g = &g_games[gi];
+
+                fillRect(renderer, 1240, 340, 560, 2, 45, 58, 82);
+                drawText(renderer, "TITLE", 1240, 370, 2, 148, 163, 184);
+                drawTextMax(renderer, g->title, 1240, 404, 3, 26, 248, 250, 252);
+
+                drawText(renderer, "TITLE ID", 1240, 480, 2, 148, 163, 184);
+                drawText(renderer, g->titleId, 1240, 514, 4, 56, 189, 248);
+
+                drawText(renderer, "VERSION", 1240, 590, 2, 148, 163, 184);
+                drawText(renderer, g->version, 1240, 624, 3, 52, 211, 153);
+
+                drawText(renderer, "SOURCE", 1240, 695, 2, 148, 163, 184);
+                drawTextMax(renderer, g->sourcePath, 1240, 728, 2, 34, 226, 232, 240);
+
+                drawText(renderer, "FAVORITE", 1240, 795, 2, 148, 163, 184);
+                drawText(renderer, g->favorite ? "YES (STARRED)" : "NO", 1240, 828, 3, g->favorite ? 251 : 148, g->favorite ? 191 : 163, g->favorite ? 36 : 184);
+            } else {
+                drawText(renderer, "NO SELECTION", 1240, 380, 3, 100, 116, 139);
+            }
+        }
+        else if (screen == SCR_SYSTEM) {
+            drawText(renderer, "SYSTEM & CONTROLLER DIAGNOSTICS", 80, 168, 4, 248, 250, 252);
+
+            fillRect(renderer, 80, 252, 860, 640, 19, 28, 46);
+            strokeRect(renderer, 80, 252, 860, 640, 2, 45, 58, 82);
+            drawText(renderer, "LIBRARY SCANNER", 120, 290, 3, 56, 189, 248);
+
+            char buf[80];
+            snprintf(buf, sizeof(buf), "GAMES FOUND: %d", g_gameCount);
+            drawText(renderer, buf, 120, 360, 3, 52, 211, 153);
+            snprintf(buf, sizeof(buf), "DIRECTORIES SCANNED: %d", g_scannedDirs);
+            drawText(renderer, buf, 120, 420, 3, 226, 232, 240);
+            snprintf(buf, sizeof(buf), "PRIMARY PATH: %s", g_lastScanSource);
+            drawTextMax(renderer, buf, 120, 480, 2, 42, 226, 232, 240);
+            snprintf(buf, sizeof(buf), "FAVORITES FILE: %s", FAV_FILE);
+            drawText(renderer, buf, 120, 535, 2, 148, 163, 184);
+
+            // Controller Live Readout
+            fillRect(renderer, 980, 252, 860, 640, 19, 28, 46);
+            strokeRect(renderer, 980, 252, 860, 640, 2, 45, 58, 82);
+            drawText(renderer, "DUALSHOCK 4 LIVE STATE", 1020, 290, 3, 56, 189, 248);
+
+            snprintf(buf, sizeof(buf), "PAD HANDLE: %d  USER: %d", padHandle, userId);
+            drawText(renderer, buf, 1020, 360, 3, 226, 232, 240);
+            snprintf(buf, sizeof(buf), "CONNECTED: %s", padConnected ? "YES" : "POLLING");
+            drawText(renderer, buf, 1020, 420, 3, padConnected ? 52 : 251, padConnected ? 211 : 191, padConnected ? 153 : 36);
+            snprintf(buf, sizeof(buf), "BUTTONS MASK: 0X%08X", lastButtons);
+            drawText(renderer, buf, 1020, 480, 3, 56, 189, 248);
+            snprintf(buf, sizeof(buf), "L-STICK: X=%d  Y=%d", (int)padData.leftStick.x, (int)padData.leftStick.y);
+            drawText(renderer, buf, 1020, 540, 3, 226, 232, 240);
+            snprintf(buf, sizeof(buf), "R-STICK: X=%d  Y=%d", (int)padData.rightStick.x, (int)padData.rightStick.y);
+            drawText(renderer, buf, 1020, 600, 3, 226, 232, 240);
+            snprintf(buf, sizeof(buf), "TRIGGERS: L2=%d  R2=%d", (int)padData.analogButtons.l2, (int)padData.analogButtons.r2);
+            drawText(renderer, buf, 1020, 660, 3, 226, 232, 240);
+        }
+
+        // Bottom Bar
+        fillRect(renderer, 0, 995, SCREEN_W, 85, 13, 19, 34);
+        fillRect(renderer, 0, 995, SCREEN_W, 2, 30, 41, 59);
+        drawText(renderer, statusMsg, 80, 1028, 2, 52, 211, 153);
+        drawText(renderer, "X SELECT   O BACK   TRIANGLE FAV   SQUARE RESCAN   OPTIONS EXIT", 790, 1028, 2, 226, 232, 240);
+
+        SDL_RenderPresent(renderer);
         SDL_Delay(16);
     }
 
-    if (pad)
-        SDL_GameControllerClose(pad);
-
-    SDL_DestroyRenderer(ren);
-    SDL_DestroyWindow(win);
+    if (padHandle >= 0) scePadClose(padHandle);
+    sceUserServiceTerminate();
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
     SDL_Quit();
-
     return 0;
 }
