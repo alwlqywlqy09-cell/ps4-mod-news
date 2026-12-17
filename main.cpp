@@ -1567,13 +1567,28 @@ typedef int (*HttpCreateConnFn)(int tplId, const char* url, int enableKeepalive)
 typedef int (*HttpCreateReqFn)(int connId, int method, const char* url, uint64_t contentLength);
 typedef int (*HttpSendReqFn)(int reqId, const void* postData, size_t size);
 typedef int (*HttpGetStatusFn)(int reqId, int* statusCode);
+typedef int (*HttpGetContentLenFn)(int reqId, int* result, uint64_t* contentLength);
 typedef int (*HttpReadDataFn)(int reqId, void* data, size_t size);
 typedef int (*HttpDeleteIdFn)(int id);
-typedef int (*HttpTermFn)(int id);
 
-static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* outBytes) {
+// Live download progress state (polled by Web Panel /api/status)
+static bool g_dlActive = false;
+static uint64_t g_dlBytes = 0;
+static uint64_t g_dlTotal = 0;
+static char g_dlName[160] = "";
+static char g_dlStage[96] = "IDLE";
+
+static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* outBytes, const char** outStage) {
     if (outBytes) *outBytes = 0;
+    if (outStage) *outStage = "url_check";
     if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) return -1001;
+
+    g_dlActive = true;
+    g_dlBytes = 0;
+    g_dlTotal = 0;
+    const char* sl = strrchr(destPath, '/');
+    snprintf(g_dlName, sizeof(g_dlName), "%s", sl ? (sl + 1) : destPath);
+    snprintf(g_dlStage, sizeof(g_dlStage), "INIT NET/SSL/HTTP");
 
     ensureNetInitialized();
     int netMod = sceKernelLoadStartModule("/system/common/lib/libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
@@ -1582,10 +1597,14 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
     if (sslMod < 0) sslMod = sceKernelLoadStartModule("libSceSsl.sprx", 0, nullptr, 0, nullptr, nullptr);
     int httpMod = sceKernelLoadStartModule("/system/common/lib/libSceHttp.sprx", 0, nullptr, 0, nullptr, nullptr);
     if (httpMod < 0) httpMod = sceKernelLoadStartModule("libSceHttp.sprx", 0, nullptr, 0, nullptr, nullptr);
-    if (netMod < 0 || sslMod < 0 || httpMod < 0) return -1002;
+    if (netMod < 0 || sslMod < 0 || httpMod < 0) {
+        if (outStage) *outStage = "load_sprx";
+        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SPRX LOAD ERR");
+        return -1002;
+    }
 
     void *sPool=nullptr, *sSsl=nullptr, *sHttpInit=nullptr, *sTpl=nullptr, *sConn=nullptr;
-    void *sReq=nullptr, *sSend=nullptr, *sStat=nullptr, *sRead=nullptr;
+    void *sReq=nullptr, *sSend=nullptr, *sStat=nullptr, *sLen=nullptr, *sRead=nullptr;
     void *sDelReq=nullptr, *sDelConn=nullptr, *sDelTpl=nullptr;
     sceKernelDlsym(netMod, "sceNetPoolCreate", &sPool);
     sceKernelDlsym(sslMod, "sceSslInit", &sSsl);
@@ -1595,37 +1614,78 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
     sceKernelDlsym(httpMod, "sceHttpCreateRequestWithURL", &sReq);
     sceKernelDlsym(httpMod, "sceHttpSendRequest", &sSend);
     sceKernelDlsym(httpMod, "sceHttpGetStatusCode", &sStat);
+    sceKernelDlsym(httpMod, "sceHttpGetResponseContentLength", &sLen);
     sceKernelDlsym(httpMod, "sceHttpReadData", &sRead);
     sceKernelDlsym(httpMod, "sceHttpDeleteRequest", &sDelReq);
     sceKernelDlsym(httpMod, "sceHttpDeleteConnection", &sDelConn);
     sceKernelDlsym(httpMod, "sceHttpDeleteTemplate", &sDelTpl);
 
-    if (!sPool || !sSsl || !sHttpInit || !sTpl || !sConn || !sReq || !sSend || !sRead) return -1003;
+    if (!sPool || !sSsl || !sHttpInit || !sTpl || !sConn || !sReq || !sSend || !sRead) {
+        if (outStage) *outStage = "dlsym";
+        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "DLSYM ERR");
+        return -1003;
+    }
 
-    int netMemId = ((NetPoolCreateFn)sPool)("nexora_dl", 64 * 1024, 0);
-    if (netMemId < 0) return netMemId;
-    int sslCtx = ((SslInitFn)sSsl)(300 * 1024);
-    if (sslCtx < 0) return sslCtx;
-    int httpCtx = ((HttpInitFn)sHttpInit)(netMemId, sslCtx, 256 * 1024);
-    if (httpCtx < 0) return httpCtx;
+    // Reuse initialized contexts across downloads so repeated calls don't exhaust pools
+    static int s_netMemId = -1;
+    static int s_sslCtx = -1;
+    static int s_httpCtx = -1;
+    if (s_netMemId < 0) {
+        s_netMemId = ((NetPoolCreateFn)sPool)("nexora_dl", 128 * 1024, 0);
+        if (s_netMemId < 0) {
+            if (outStage) *outStage = "sceNetPoolCreate";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "NET POOL ERR");
+            return s_netMemId;
+        }
+    }
+    if (s_sslCtx < 0) {
+        s_sslCtx = ((SslInitFn)sSsl)(512 * 1024);
+        if (s_sslCtx < 0) {
+            if (outStage) *outStage = "sceSslInit";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SSL INIT ERR");
+            return s_sslCtx;
+        }
+    }
+    if (s_httpCtx < 0) {
+        s_httpCtx = ((HttpInitFn)sHttpInit)(s_netMemId, s_sslCtx, 512 * 1024);
+        if (s_httpCtx < 0) {
+            if (outStage) *outStage = "sceHttpInit";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "HTTP INIT ERR");
+            return s_httpCtx;
+        }
+    }
 
-    int tpl = ((HttpCreateTplFn)sTpl)(httpCtx, "NEXORA-PS4/1.2", 2, 0);
-    if (tpl < 0) return tpl;
+    int tpl = ((HttpCreateTplFn)sTpl)(s_httpCtx, "NEXORA-PS4/1.2", 2, 0);
+    if (tpl < 0) {
+        if (outStage) *outStage = "sceHttpCreateTemplate";
+        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TEMPLATE ERR");
+        return tpl;
+    }
     int conn = ((HttpCreateConnFn)sConn)(tpl, url, 1);
-    if (conn < 0) { if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl); return conn; }
-    // method 0 = GET
+    if (conn < 0) {
+        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        if (outStage) *outStage = "sceHttpCreateConnectionWithURL";
+        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "CONNECT ERR");
+        return conn;
+    }
+    // method 0 = ORBIS_METHOD_GET
     int req = ((HttpCreateReqFn)sReq)(conn, 0, url, 0);
     if (req < 0) {
         if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
         if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        if (outStage) *outStage = "sceHttpCreateRequestWithURL";
+        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "REQUEST ERR");
         return req;
     }
 
+    snprintf(g_dlStage, sizeof(g_dlStage), "CONNECTING...");
     int sret = ((HttpSendReqFn)sSend)(req, nullptr, 0);
     if (sret < 0) {
         if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
         if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
         if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        if (outStage) *outStage = "sceHttpSendRequest";
+        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SEND REQ ERR");
         return sret;
     }
 
@@ -1635,7 +1695,15 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
         if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
         if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        if (outStage) *outStage = "http_status";
+        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "HTTP %d", status);
         return -status;
+    }
+
+    if (sLen) {
+        int lenRes = 0;
+        uint64_t cl = 0;
+        if (((HttpGetContentLenFn)sLen)(req, &lenRes, &cl) == 0 && cl > 0) g_dlTotal = cl;
     }
 
     int outFd = open(destPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -1643,22 +1711,29 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
         if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
         if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+        if (outStage) *outStage = "open_dest";
+        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "FILE OPEN ERR");
         return -1004;
     }
 
+    snprintf(g_dlStage, sizeof(g_dlStage), "DOWNLOADING");
     static uint8_t dlBuf[32768];
     uint64_t total = 0;
     while (true) {
         int r = ((HttpReadDataFn)sRead)(req, dlBuf, sizeof(dlBuf));
-        if (r < 0) { total = 0; close(outFd); unlink(destPath);
+        if (r < 0) {
+            total = 0; close(outFd); unlink(destPath);
             if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
             if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
             if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+            if (outStage) *outStage = "sceHttpReadData";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "READ ERR");
             return r;
         }
         if (r == 0) break;
         write(outFd, dlBuf, (size_t)r);
         total += (uint64_t)r;
+        g_dlBytes = total;
     }
     fsync(outFd);
     close(outFd);
@@ -1667,7 +1742,28 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
     if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
     if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
     if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
+    g_dlActive = false;
+    snprintf(g_dlStage, sizeof(g_dlStage), (total > 0) ? "DONE" : "EMPTY FILE");
+    if (outStage && total == 0) *outStage = "empty_file";
     return (total > 0) ? 0 : -1005;
+}
+
+static void appendSaveJsonDir(const char* dirPath, const char* loc, char* out, size_t outSz, size_t* pos, bool* first) {
+    DIR* d = opendir(dirPath);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        char full[512];
+        snprintf(full, sizeof(full), "%s/%s", dirPath, ent->d_name);
+        if (!dirExists(full)) continue;
+        int fc = 0; uint64_t tb = 0;
+        measureDirRecursive(full, &fc, &tb, 0);
+        int n = snprintf(out + *pos, outSz - *pos, "%s{\"id\":\"%s\",\"loc\":\"%s\",\"files\":%d,\"mb\":%.2f}",
+            *first ? "" : ",", ent->d_name, loc, fc, (double)tb / (1024.0 * 1024.0));
+        if (n > 0 && *pos + (size_t)n < outSz - 8) { *pos += (size_t)n; *first = false; }
+    }
+    closedir(d);
 }
 
 static void appendPkgJsonDir(const char* dirPath, char* out, size_t outSz, size_t* pos, bool* first) {
@@ -1830,27 +1926,33 @@ static void pollWebServer() {
         char dest[512];
         snprintf(dest, sizeof(dest), "/data/%s", fname);
         uint64_t dlBytes = 0;
-        int dret = downloadUrlToFile(url, dest, &dlBytes);
-        char json[360];
+        const char* dlStage = "unknown";
+        int dret = downloadUrlToFile(url, dest, &dlBytes, &dlStage);
+        char json[440];
         if (dret == 0) {
             int iret = installPkgFile(dest);
-            int jl = snprintf(json, sizeof(json), "{\"ok\":%s,\"path\":\"%s\",\"bytes\":%llu,\"install_ret\":%d,\"hex\":\"0x%08X\"}",
+            int jl = snprintf(json, sizeof(json),
+                "{\"ok\":%s,\"stage\":\"install\",\"path\":\"%s\",\"bytes\":%llu,\"install_ret\":%d,\"hex\":\"0x%08X\"}",
                 iret == 0 ? "true" : "false", dest, (unsigned long long)dlBytes, iret, (unsigned int)iret);
             sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
         } else {
-            int jl = snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"download failed\",\"ret\":%d,\"hex\":\"0x%08X\"}",
-                dret, (unsigned int)dret);
+            int jl = snprintf(json, sizeof(json),
+                "{\"ok\":false,\"stage\":\"%s\",\"error\":\"download failed\",\"ret\":%d,\"hex\":\"0x%08X\"}",
+                dlStage, dret, (unsigned int)dret);
             sendHttpResponse(cfd, "500 Internal Server Error", "application/json", json, (size_t)jl);
         }
     } else if (strcmp(path, "/api/status") == 0) {
         refreshSystemStats(false);
-        char json[640];
+        char json[840];
         int jlen = snprintf(json, sizeof(json),
-            "{\"ver\":\"%s\",\"fw\":\"%s\",\"cpu\":%d,\"soc\":%d,\"fan\":%d,\"hdd_free\":%llu,\"hdd_total\":%llu,\"usb_free\":%llu,\"usb_total\":%llu,\"games\":%d,\"ip\":\"%s\",\"last\":\"%s\"}",
+            "{\"ver\":\"%s\",\"fw\":\"%s\",\"cpu\":%d,\"soc\":%d,\"fan\":%d,\"hdd_free\":%llu,\"hdd_total\":%llu,\"usb_free\":%llu,\"usb_total\":%llu,\"games\":%d,\"ip\":\"%s\",\"last\":\"%s\",\"dl_active\":%s,\"dl_bytes\":%llu,\"dl_total\":%llu,\"dl_stage\":\"%s\",\"dl_name\":\"%s\"}",
             APP_VERSION_STR, g_fwVersion, g_cpuTempC, g_socTempC, g_fanTargetC,
             (unsigned long long)g_hddFreeGB, (unsigned long long)g_hddTotalGB,
             (unsigned long long)g_usbFreeGB, (unsigned long long)g_usbTotalGB,
-            g_gameCount, g_ps4IpStr, g_webLastEvent);
+            g_gameCount, g_ps4IpStr, g_webLastEvent,
+            g_dlActive ? "true" : "false",
+            (unsigned long long)g_dlBytes, (unsigned long long)g_dlTotal,
+            g_dlStage, g_dlName);
         sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jlen);
     } else if (strcmp(path, "/api/fan") == 0) {
         char tbuf[16] = "";
@@ -1860,6 +1962,14 @@ static void pollWebServer() {
         char json[160];
         int jlen = snprintf(json, sizeof(json), "{\"ok\":%s,\"fan\":%d,\"ret\":%d}", ok ? "true" : "false", g_fanTargetC, g_fanLastRet);
         sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jlen);
+    } else if (strcmp(path, "/api/saves") == 0) {
+        static char json[8192];
+        size_t pos = 0; bool first = true;
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
+        appendSaveJsonDir(SAVE_BACKUP_INTERNAL, "HDD", json, sizeof(json), &pos, &first);
+        appendSaveJsonDir(SAVE_BACKUP_USB, "USB0", json, sizeof(json), &pos, &first);
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
+        sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
     } else if (strcmp(path, "/api/pkgs") == 0) {
         static char json[8192];
         size_t pos = 0; bool first = true;
@@ -1881,52 +1991,108 @@ static void pollWebServer() {
         }
     } else {
         static const char* html =
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>NEXORA Web Studio</title>"
-            "<style>body{background:#0b1220;color:#e8f1ff;font-family:system-ui,sans-serif;margin:0;padding:14px}"
-            ".card{background:#121e33;border:1px solid #2b4570;border-radius:12px;padding:14px;margin-bottom:12px}"
-            "h1{color:#38d6ff;font-size:20px;margin:0 0 8px}h2{font-size:15px;color:#7cf5b9;margin:0 0 10px}"
-            ".row{display:flex;justify-content:space-between;padding:4px 0;font-size:14px}"
-            "button{background:#1d3557;color:#fff;border:1px solid #38d6ff;border-radius:8px;padding:8px 12px;margin:3px;font-weight:600}"
-            "button.g{border-color:#4ef0a5;color:#4ef0a5}input[type=file]{width:100%;margin:8px 0;color:#ccc}"
-            ".pkg{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #1e3252;padding:6px 0;font-size:13px}"
-            "#msg{color:#ffd166;font-size:13px;margin-top:6px}</style></head><body>"
-            "<h1>NEXORA GAME STUDIO v01.02</h1>"
-            "<div class=\"card\"><h2>LIVE STATUS</h2><div id=\"st\">Loading...</div><div id=\"msg\"></div></div>"
-            "<div class=\"card\"><h2>FAN CONTROL (/dev/icc_fan)</h2>"
-            "<button onclick=\"setFan(60)\">60C</button><button onclick=\"setFan(65)\">65C</button>"
-            "<button onclick=\"setFan(70)\">70C</button><button onclick=\"setFan(75)\">75C</button>"
-            "<button class=\"g\" onclick=\"setFan(79)\">79C DEFAULT</button></div>"
-            "<div class=\"card\"><h2>DIRECT PKG URL DOWNLOAD</h2>"
-            "<input type=\"url\" id=\"u\" placeholder=\"https://example.com/app.pkg\" style=\"width:100%;padding:8px;border-radius:8px;border:1px solid #2b4570;background:#0b1220;color:#fff;box-sizing:border-box;margin-bottom:8px\">"
-            "<button class=\"g\" onclick=\"dl()\">DOWNLOAD &amp; INSTALL</button></div>"
-            "<div class=\"card\"><h2>UPLOAD PKG OR IMAGE</h2>"
-            "<input type=\"file\" id=\"f\"><button class=\"g\" onclick=\"up()\">UPLOAD TO PS4</button></div>"
-            "<div class=\"card\"><h2>PKG INSTALLER (/data &amp; /mnt/usb0)</h2>"
-            "<button onclick=\"loadPkgs()\">REFRESH LIST</button><div id=\"pkgs\"></div></div>"
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1\">"
+            "<title>NEXORA Web Studio v01.02</title>"
+            "<style>"
+            ":root{--bg:#070d19;--card:#0f192d;--brd:#233b63;--acc:#36d1ff;--ok:#3ff0a5;--warn:#ffd166;--err:#ff5c77;--txt:#eaf2ff;--mut:#8aa4cb}"
+            "*{box-sizing:border-box}body{background:radial-gradient(circle at top,#102344,#070d19 60%);color:var(--txt);font-family:system-ui,-apple-system,sans-serif;margin:0;padding:12px;min-height:100vh}"
+            ".hdr{display:flex;justify-content:space-between;align-items:center;padding:10px 4px 14px}"
+            ".brand{font-weight:800;font-size:19px;letter-spacing:.6px;color:var(--acc)}.ver{font-size:11px;padding:3px 8px;border-radius:99px;background:#132a4c;border:1px solid var(--acc);color:var(--acc)}"
+            ".card{background:var(--card);border:1px solid var(--brd);border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 8px 24px rgba(0,0,0,.35)}"
+            "h2{font-size:12px;letter-spacing:1px;color:var(--ok);margin:0 0 10px;text-transform:uppercase}"
+            ".grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}.stat{background:#091224;border:1px solid #1b2f52;border-radius:10px;padding:9px}"
+            ".stat .k{font-size:10px;color:var(--mut);text-transform:uppercase}.stat .v{font-size:17px;font-weight:700;margin-top:2px}"
+            ".barWrap{height:10px;background:#091224;border:1px solid #1f365e;border-radius:99px;overflow:hidden;margin-top:8px}"
+            ".bar{height:100%;width:0%;background:linear-gradient(90deg,var(--acc),var(--ok));transition:width .18s ease}"
+            ".barText{font-size:12px;color:var(--mut);margin-top:6px;display:flex;justify-content:space-between}"
+            ".btns{display:flex;flex-wrap:wrap;gap:6px}"
+            "button{flex:1;min-width:60px;background:#16294a;color:#fff;border:1px solid var(--acc);border-radius:9px;padding:10px;font-weight:700;font-size:13px}"
+            "button.g{background:#0f2e2c;border-color:var(--ok);color:var(--ok)}button.active{background:var(--acc);color:#06101f}"
+            "input[type=url],input[type=file]{width:100%;padding:10px;border-radius:9px;border:1px solid var(--brd);background:#091224;color:#fff;margin-bottom:8px;font-size:13px}"
+            ".item{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #1a2d4e;padding:9px 0;gap:8px;font-size:13px}"
+            ".item .meta{font-size:11px;color:var(--mut)}.badge{font-size:10px;padding:2px 6px;border-radius:6px;background:#172d50;color:var(--acc)}"
+            "#toast{position:sticky;top:8px;z-index:9;display:none;background:#132642;border:1px solid var(--warn);color:var(--warn);padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:10px}"
+            "</style></head><body>"
+            "<div class=hdr><div class=brand>NEXORA WEB STUDIO</div><div class=ver>v01.02</div></div>"
+            "<div id=toast></div>"
+
+            "<div class=card><h2>Live Console Monitor</h2><div class=grid>"
+            "<div class=stat><div class=k>Firmware</div><div class=v id=v_fw>--</div></div>"
+            "<div class=stat><div class=k>Games</div><div class=v id=v_games>--</div></div>"
+            "<div class=stat><div class=k>CPU Temp</div><div class=v id=v_cpu>--</div></div>"
+            "<div class=stat><div class=k>SoC Temp</div><div class=v id=v_soc>--</div></div></div>"
+            "<div class=barText><span>Internal HDD Free</span><span id=v_hdd>--</span></div>"
+            "<div class=barWrap><div class=bar id=b_hdd></div></div>"
+            "<div class=barText><span>USB0</span><span id=v_usb>--</span></div></div>"
+
+            "<div class=card><h2>Direct PKG URL Download</h2>"
+            "<input type=url id=u placeholder=\"https://example.com/homebrew.pkg\">"
+            "<button class=g style=width:100% onclick=dl()>DOWNLOAD &amp; INSTALL TO PS4</button>"
+            "<div class=barWrap><div class=bar id=b_dl></div></div>"
+            "<div class=barText><span id=t_dl_stage>Idle</span><span id=t_dl_pct>0%</span></div></div>"
+
+            "<div class=card><h2>Upload File to PS4 (Real Progress)</h2>"
+            "<input type=file id=f>"
+            "<button class=g style=width:100% onclick=up()>UPLOAD (.PKG &rarr; /data | IMG &rarr; /data/nexora_uploads)</button>"
+            "<div class=barWrap><div class=bar id=b_up></div></div>"
+            "<div class=barText><span id=t_up_stage>Ready</span><span id=t_up_pct>0%</span></div></div>"
+
+            "<div class=card><h2>Fan Control (/dev/icc_fan)</h2><div class=btns id=fanBtns>"
+            "<button data-t=60 onclick=setFan(60)>60&deg;C</button>"
+            "<button data-t=65 onclick=setFan(65)>65&deg;C</button>"
+            "<button data-t=70 onclick=setFan(70)>70&deg;C</button>"
+            "<button data-t=75 onclick=setFan(75)>75&deg;C</button>"
+            "<button data-t=79 class=g onclick=setFan(79)>79&deg;C</button></div></div>"
+
+            "<div class=card><h2>PKG Installer (/data &amp; /mnt/usb0)</h2>"
+            "<button style=width:100%;margin-bottom:6px onclick=loadPkgs()>REFRESH PKG LIST</button>"
+            "<div id=pkgs class=meta>Loading...</div></div>"
+
+            "<div class=card><h2>Save Backups</h2>"
+            "<button style=width:100%;margin-bottom:6px onclick=loadSaves()>REFRESH SAVES</button>"
+            "<div id=saves class=meta>Loading...</div></div>"
+
             "<script>"
-            "function msg(t){document.getElementById('msg').textContent=t}"
-            "async function stat(){try{const r=await fetch('/api/status');const d=await r.json();"
-            "document.getElementById('st').innerHTML="
-            "`<div class=row><span>FW</span><b>${d.fw}</b></div>`"
-            "+`<div class=row><span>CPU / SoC</span><b>${d.cpu}C / ${d.soc}C</b></div>`"
-            "+`<div class=row><span>Fan Target</span><b>${d.fan}C</b></div>`"
-            "+`<div class=row><span>HDD Free</span><b>${d.hdd_free} / ${d.hdd_total} GB</b></div>`"
-            "+`<div class=row><span>USB0 Free</span><b>${d.usb_free} / ${d.usb_total} GB</b></div>`"
-            "+`<div class=row><span>Games</span><b>${d.games}</b></div>`"
-            "+`<div class=row><span>Last</span><b>${d.last}</b></div>`;}catch(e){}}"
-            "async function setFan(t){msg('Setting fan '+t+'C...');const r=await fetch('/api/fan?temp='+t);const d=await r.json();msg(d.ok?'Fan set to '+d.fan+'C':'Fan error: '+d.ret);stat()}"
-            "async function dl(){const u=document.getElementById('u').value.trim();if(!u){msg('Paste a direct .pkg URL first');return;}"
-            "msg('Downloading to PS4...');try{const r=await fetch('/api/download?url='+encodeURIComponent(u));"
-            "const d=await r.json();msg(d.ok?'Downloaded & install started!':'Error: '+(d.hex||d.error));loadPkgs();stat();}catch(e){msg('Download error: '+e.message)}}"
-            "async function up(){const f=document.getElementById('f').files[0];if(!f){msg('Select a file first');return;}"
-            "msg('Uploading '+f.name+' ('+(f.size/1048576).toFixed(1)+' MB)...');try{const r=await fetch('/api/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f});"
-            "const d=await r.json();msg(d.ok?'Uploaded: '+d.path:'Upload failed: '+(d.error||d.bytes+'/'+d.expected));loadPkgs();}catch(e){msg('Upload error: '+e.message)}}"
-            "async function loadPkgs(){const r=await fetch('/api/pkgs');const list=await r.json();"
-            "document.getElementById('pkgs').innerHTML=list.length?list.map(p=>`<div class=pkg><span>${p.name} (${p.mb} MB)</span><button class=g onclick=\"inst('${encodeURIComponent(p.path)}')\">INSTALL</button></div>`).join(''):'No PKG files found';}"
-            "async function inst(p){msg('Installing...');const r=await fetch('/api/install?path='+p);const d=await r.json();msg(d.ok?'Install started! Check PS4 notifications':'Failed: '+d.hex);stat()}"
-            "stat();loadPkgs();setInterval(stat,3000);"
+            "function toast(m,err){const e=document.getElementById('toast');e.style.display='block';e.style.borderColor=err?'#ff5c77':'#3ff0a5';e.style.color=err?'#ff5c77':'#3ff0a5';e.textContent=m;}"
+            "async function stat(){try{const d=await (await fetch('/api/status')).json();"
+            "document.getElementById('v_fw').textContent=d.fw;"
+            "document.getElementById('v_games').textContent=d.games;"
+            "document.getElementById('v_cpu').textContent=d.cpu>0?d.cpu+' C':'N/A';"
+            "document.getElementById('v_soc').textContent=d.soc>0?d.soc+' C':'N/A';"
+            "document.getElementById('v_hdd').textContent=d.hdd_total>0?(d.hdd_free+' / '+d.hdd_total+' GB'):'N/A';"
+            "if(d.hdd_total>0){const used=Math.max(0,Math.min(100,((d.hdd_total-d.hdd_free)/d.hdd_total)*100));document.getElementById('b_hdd').style.width=used.toFixed(1)+'%';}"
+            "document.getElementById('v_usb').textContent=d.usb_total>0?(d.usb_free+' / '+d.usb_total+' GB'):'Not mounted';"
+            "document.querySelectorAll('#fanBtns button').forEach(b=>b.classList.toggle('active',Number(b.dataset.t)===d.fan));"
+            "if(d.dl_active||d.dl_bytes>0){const pct=d.dl_total>0?Math.min(100,(d.dl_bytes/d.dl_total)*100):0;"
+            "document.getElementById('b_dl').style.width=(d.dl_total>0?pct.toFixed(1):25)+'%';"
+            "document.getElementById('t_dl_stage').textContent=d.dl_stage+' ('+(d.dl_bytes/1048576).toFixed(1)+' MB)';"
+            "document.getElementById('t_dl_pct').textContent=d.dl_total>0?pct.toFixed(0)+'%':'...';}"
+            "}catch(e){}}"
+            "async function setFan(t){const d=await (await fetch('/api/fan?temp='+t)).json();toast(d.ok?'Fan threshold set to '+d.fan+' C':'Fan error: '+d.ret,!d.ok);stat();}"
+            "async function dl(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}"
+            "document.getElementById('b_dl').style.width='10%';document.getElementById('t_dl_stage').textContent='Connecting...';toast('Downloading directly to PS4...');"
+            "try{const d=await (await fetch('/api/download?url='+encodeURIComponent(u))).json();"
+            "if(d.ok){document.getElementById('b_dl').style.width='100%';document.getElementById('t_dl_pct').textContent='100%';document.getElementById('t_dl_stage').textContent='Install Started';toast('Downloaded & install started! Check PS4 notifications');loadPkgs();}"
+            "else{document.getElementById('t_dl_stage').textContent='Failed: '+(d.stage||'')+' '+(d.hex||'');toast('Error ['+(d.stage||'err')+']: '+(d.hex||d.error),true);}}"
+            "catch(e){toast('Connection error: '+e.message,true);}stat();}"
+            "function up(){const f=document.getElementById('f').files[0];if(!f){toast('Choose a file first',true);return;}"
+            "const xhr=new XMLHttpRequest();const t0=Date.now();"
+            "xhr.open('POST','/api/upload?name='+encodeURIComponent(f.name),true);"
+            "xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=(e.loaded/e.total)*100;const sp=(e.loaded/1048576)/Math.max(0.1,(Date.now()-t0)/1000);"
+            "document.getElementById('b_up').style.width=p.toFixed(1)+'%';document.getElementById('t_up_pct').textContent=p.toFixed(0)+'%';"
+            "document.getElementById('t_up_stage').textContent=(e.loaded/1048576).toFixed(1)+' / '+(e.total/1048576).toFixed(1)+' MB ('+sp.toFixed(1)+' MB/s)';}};"
+            "xhr.onload=()=>{try{const d=JSON.parse(xhr.responseText);"
+            "if(d.ok){document.getElementById('b_up').style.width='100%';document.getElementById('t_up_pct').textContent='100%';document.getElementById('t_up_stage').textContent='Saved';toast('Uploaded: '+d.path);loadPkgs();}"
+            "else toast('Upload failed: '+(d.error||d.bytes+'/'+d.expected),true);}catch(e){toast('Bad response from PS4',true);}};"
+            "xhr.onerror=()=>toast('Upload network error (check Wi-Fi / file size)',true);"
+            "toast('Uploading '+f.name+'...');xhr.send(f);}"
+            "async function loadPkgs(){try{const l=await (await fetch('/api/pkgs')).json();"
+            "document.getElementById('pkgs').innerHTML=l.length?l.map(p=>`<div class=item><div><b>${p.name}</b><div class=meta>${p.mb} MB &middot; <span class=badge>${p.path.startsWith('/mnt/usb0')?'USB0':'HDD'}</span></div></div><button class=g style=flex:0;padding:8px 12px onclick=\"inst('${encodeURIComponent(p.path)}')\">INSTALL</button></div>`).join(''):'No .pkg files found';}catch(e){}}"
+            "async function inst(p){toast('Starting install...');const d=await (await fetch('/api/install?path='+p)).json();toast(d.ok?'Install started! Check PS4 notifications':'Install failed: '+d.hex,!d.ok);}"
+            "async function loadSaves(){try{const l=await (await fetch('/api/saves')).json();"
+            "document.getElementById('saves').innerHTML=l.length?l.map(s=>`<div class=item><div><b>${s.id}</b><div class=meta>${s.files} files &middot; ${s.mb} MB</div></div><span class=badge>${s.loc}</span></div>`).join(''):'No backups yet';}catch(e){}}"
+            "stat();loadPkgs();loadSaves();setInterval(stat,2500);"
             "</script></body></html>";
         sendHttpResponse(cfd, "200 OK", "text/html; charset=utf-8", html, strlen(html));
     }
