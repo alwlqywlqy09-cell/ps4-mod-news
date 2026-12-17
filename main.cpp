@@ -479,6 +479,14 @@ static void deleteDirRecursive(const char* path, int depth) {
     rmdir(path);
 }
 
+static uint64_t getFileSizeLseek(const char* filePath) {
+    int fd = open(filePath, O_RDONLY);
+    if (fd < 0) return 0;
+    off_t sz = lseek(fd, 0, SEEK_END);
+    close(fd);
+    return (sz > 0) ? (uint64_t)sz : 0;
+}
+
 static void measureDirRecursive(const char* path, int* outFiles, uint64_t* outBytes, int depth) {
     if (depth > 8) return;
     DIR* dir = opendir(path);
@@ -488,12 +496,23 @@ static void measureDirRecursive(const char* path, int* outFiles, uint64_t* outBy
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         char child[512];
         snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        struct stat st;
-        if (stat(child, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) measureDirRecursive(child, outFiles, outBytes, depth + 1);
-        else if (S_ISREG(st.st_mode)) {
-            if (outFiles) (*outFiles)++;
-            if (outBytes) *outBytes += (uint64_t)st.st_size;
+        // Avoid musl vs FreeBSD/Orbis struct stat layout mismatch: use d_type / dirExists + lseek(SEEK_END)
+        bool isDir = false;
+        if (ent->d_type == DT_DIR) {
+            isDir = true;
+        } else if (ent->d_type == DT_REG) {
+            isDir = false;
+        } else {
+            isDir = dirExists(child);
+        }
+        if (isDir) {
+            measureDirRecursive(child, outFiles, outBytes, depth + 1);
+        } else {
+            uint64_t fsz = getFileSizeLseek(child);
+            if (fsz > 0) {
+                if (outFiles) (*outFiles)++;
+                if (outBytes) *outBytes += fsz;
+            }
         }
     }
     closedir(dir);
@@ -1209,22 +1228,34 @@ static void installPkgFile(const char* pkgPath) {
     if (mod < 0) mod = sceKernelLoadStartModule("libSceAppInstUtil.sprx", 0, nullptr, 0, nullptr, nullptr);
     if (mod < 0) {
         char msg[160]; snprintf(msg, sizeof(msg), "APPINSTUTIL LOAD ERR: 0X%08X", (unsigned int)mod);
-        setToast(msg, true, 5500); return;
+        setToast(msg, true, 6000); return;
     }
     void *symInit = nullptr, *symInstall = nullptr;
     sceKernelDlsym(mod, "sceAppInstUtilInitialize", &symInit);
     sceKernelDlsym(mod, "sceAppInstUtilAppInstallPkg", &symInstall);
-    if (symInit) ((AppInstInitFn)symInit)();
-    if (!symInstall) { setToast("ERR: sceAppInstUtilAppInstallPkg NOT FOUND", true, 5500); return; }
+    if (!symInstall) { setToast("ERR: sceAppInstUtilAppInstallPkg NOT FOUND", true, 6000); return; }
+
+    int initRet = 0;
+    if (symInit) initRet = ((AppInstInitFn)symInit)();
 
     int ret = ((AppInstPkgFn)symInstall)(pkgPath, nullptr);
-    char msg[180];
+    // On PS4, /data/... is a symlink to /user/data/...; retry with real path if needed
+    if (ret != 0 && strncmp(pkgPath, "/data/", 6) == 0) {
+        char realPath[560];
+        snprintf(realPath, sizeof(realPath), "/user%s", pkgPath);
+        ret = ((AppInstPkgFn)symInstall)(realPath, nullptr);
+    }
+
+    char msg[200];
     if (ret == 0) {
         snprintf(msg, sizeof(msg), "INSTALL STARTED: CHECK PS4 NOTIFICATIONS");
         setToast(msg, false, 6000);
+    } else if (initRet != 0) {
+        snprintf(msg, sizeof(msg), "PKG FAIL 0X%08X (INIT 0X%08X)", (unsigned int)ret, (unsigned int)initRet);
+        setToast(msg, true, 8000);
     } else {
         snprintf(msg, sizeof(msg), "PKG INSTALL FAILED: 0X%08X", (unsigned int)ret);
-        setToast(msg, true, 6000);
+        setToast(msg, true, 8000);
     }
 }
 
