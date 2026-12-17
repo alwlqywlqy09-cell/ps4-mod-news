@@ -16,7 +16,6 @@
 #include <orbis/Pad.h>
 
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_PNG
 #define STBI_NO_STDIO
 #include <stb/stb_image.h>
 
@@ -30,6 +29,7 @@ static const int SCREEN_W = 1920;
 static const int SCREEN_H = 1080;
 static const int MAX_GAMES = 256;
 static const int MAX_FAVS = 256;
+static const size_t MAX_ICON_FILE_SIZE = 4 * 1024 * 1024;
 static const char* FAV_FILE_PATH = "/data/nexora_favorites.txt";
 static const char* SAVE_BACKUP_INTERNAL = "/data/nexora_saves";
 static const char* SAVE_BACKUP_USB = "/mnt/usb0/nexora_saves";
@@ -89,8 +89,10 @@ static int g_homeIndex = 0;
 static int g_listIndex = 0;
 static int g_scrollOffset = 0;
 
+static uint8_t g_iconFileBuf[MAX_ICON_FILE_SIZE];
 static SDL_Texture* g_iconTex = nullptr;
 static char g_iconTexTitleId[16] = "";
+static char g_iconStatus[32] = "NO ICON";
 
 static char g_toastText[220] = "";
 static uint32_t g_toastExpireMs = 0;
@@ -257,9 +259,13 @@ static int doUnjail() {
     return 0;
 }
 
-static bool fileExists(const char* path) {
-    struct stat st;
-    return (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
+static bool fileReadable(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    uint8_t testByte = 0;
+    ssize_t r = read(fd, &testByte, 1);
+    close(fd);
+    return (r == 1);
 }
 
 static bool dirExists(const char* path) {
@@ -449,12 +455,15 @@ static void findBestIcon(const char* titleId, char* outPath, size_t outSz) {
         "/system_data/priv/appmeta/%s/icon0.png",
         "/system_data/priv/appmeta/external/%s/icon0.png",
         "/user/app/%s/sce_sys/icon0.png",
-        "/mnt/ext0/user/app/%s/sce_sys/icon0.png"
+        "/mnt/ext0/user/app/%s/sce_sys/icon0.png",
+        "/user/appmeta/%s/icon0_00.png",
+        "/user/appmeta/external/%s/icon0_00.png",
+        "/user/appmeta/%s/pic0.png"
     };
     outPath[0] = '\0';
     for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
         snprintf(cand, sizeof(cand), fmts[i], titleId);
-        if (fileExists(cand)) {
+        if (fileReadable(cand)) {
             snprintf(outPath, outSz, "%s", cand);
             return;
         }
@@ -599,10 +608,13 @@ static void scanAllGames() {
 }
 
 // ---------------------------------------------------------------------------
-// PNG icon loader using bundled stb_image.h
+// Robust icon loader (PNG/JPEG via stb_image + SDL_CreateTextureFromSurface)
 // ---------------------------------------------------------------------------
 static SDL_Texture* getIconTextureForGame(const GameEntry* ge) {
-    if (!ge || !ge->hasIcon || !ge->iconPath[0]) return nullptr;
+    if (!ge || !ge->hasIcon || !ge->iconPath[0]) {
+        snprintf(g_iconStatus, sizeof(g_iconStatus), "NO FILE");
+        return nullptr;
+    }
     if (strcmp(g_iconTexTitleId, ge->titleId) == 0 && g_iconTex != nullptr) {
         return g_iconTex;
     }
@@ -611,48 +623,66 @@ static SDL_Texture* getIconTextureForGame(const GameEntry* ge) {
     snprintf(g_iconTexTitleId, sizeof(g_iconTexTitleId), "%s", ge->titleId);
 
     int fd = open(ge->iconPath, O_RDONLY);
-    if (fd < 0) return nullptr;
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
-        close(fd);
+    if (fd < 0) {
+        snprintf(g_iconStatus, sizeof(g_iconStatus), "OPEN ERR");
+        g_iconTexTitleId[0] = '\0';
         return nullptr;
     }
 
-    uint8_t* fileData = (uint8_t*)malloc((size_t)st.st_size);
-    if (!fileData) {
-        close(fd);
-        return nullptr;
-    }
-
-    ssize_t total = 0;
-    while (total < st.st_size) {
-        ssize_t n = read(fd, fileData + total, (size_t)(st.st_size - total));
+    size_t total = 0;
+    while (total < MAX_ICON_FILE_SIZE) {
+        ssize_t n = read(fd, g_iconFileBuf + total, MAX_ICON_FILE_SIZE - total);
         if (n <= 0) break;
-        total += n;
+        total += (size_t)n;
     }
     close(fd);
 
-    if (total <= 0) {
-        free(fileData);
+    if (total < 16) {
+        snprintf(g_iconStatus, sizeof(g_iconStatus), "EMPTY");
+        g_iconTexTitleId[0] = '\0';
         return nullptr;
     }
 
     int w = 0, h = 0, comp = 0;
-    unsigned char* pixels = stbi_load_from_memory(fileData, (int)total, &w, &h, &comp, 4);
-    free(fileData);
+    unsigned char* pixels = stbi_load_from_memory(g_iconFileBuf, (int)total, &w, &h, &comp, 4);
     if (!pixels || w <= 0 || h <= 0) {
         if (pixels) stbi_image_free(pixels);
+        snprintf(g_iconStatus, sizeof(g_iconStatus), "DECODE ERR");
+        g_iconTexTitleId[0] = '\0';
         return nullptr;
     }
 
-    SDL_Texture* tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w, h);
-    if (tex) {
-        SDL_UpdateTexture(tex, nullptr, pixels, w * 4);
-        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-        g_iconTex = tex;
+    SDL_Texture* tex = nullptr;
+    SDL_Surface* surf = SDL_CreateRGBSurfaceFrom(
+        pixels, w, h, 32, w * 4,
+        0x000000FF,
+        0x0000FF00,
+        0x00FF0000,
+        0xFF000000
+    );
+    if (surf) {
+        tex = SDL_CreateTextureFromSurface(g_renderer, surf);
+        SDL_FreeSurface(surf);
     }
+
+    if (!tex) {
+        tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w, h);
+        if (tex) {
+            SDL_UpdateTexture(tex, nullptr, pixels, w * 4);
+        }
+    }
+
     stbi_image_free(pixels);
+
+    if (!tex) {
+        snprintf(g_iconStatus, sizeof(g_iconStatus), "TEX ERR");
+        g_iconTexTitleId[0] = '\0';
+        return nullptr;
+    }
+
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+    g_iconTex = tex;
+    snprintf(g_iconStatus, sizeof(g_iconStatus), "OK");
     return g_iconTex;
 }
 
@@ -1004,7 +1034,7 @@ static void renderListScreen(bool onlyFavs) {
             SDL_Rect dst = {ix + 2, iy + 2, iw - 4, ih - 4};
             SDL_RenderCopy(g_renderer, tex, nullptr, &dst);
         } else {
-            drawText("NO ICON", ix + 56, iy + 110, 3, 130, 155, 185);
+            drawTextClipped(g_iconStatus, ix + 34, iy + 110, 3, 10, 160, 185, 215);
         }
 
         drawText("VERSION", rx + 296, ry + 110, 2, 145, 175, 210);
