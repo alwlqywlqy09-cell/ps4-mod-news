@@ -29,8 +29,13 @@ static const int SCREEN_W = 1920;
 static const int SCREEN_H = 1080;
 static const int MAX_GAMES = 256;
 static const int MAX_FAVS = 256;
+static const int MAX_PICKER_ITEMS = 256;
 static const size_t MAX_ICON_FILE_SIZE = 4 * 1024 * 1024;
+static const int ICON_SIZE = 512;
+
 static const char* FAV_FILE_PATH = "/data/nexora_favorites.txt";
+static const char* CUSTOM_ICONS_DIR = "/data/nexora_icons";
+static const char* ICON_BACKUP_DIR = "/data/nexora_icon_backups";
 static const char* SAVE_BACKUP_INTERNAL = "/data/nexora_saves";
 static const char* SAVE_BACKUP_USB = "/mnt/usb0/nexora_saves";
 
@@ -38,7 +43,8 @@ enum AppScreen {
     SCREEN_HOME = 0,
     SCREEN_LIBRARY = 1,
     SCREEN_FAVORITES = 2,
-    SCREEN_SYSTEM = 3
+    SCREEN_SYSTEM = 3,
+    SCREEN_FILE_PICKER = 4
 };
 
 struct GameEntry {
@@ -50,6 +56,11 @@ struct GameEntry {
     bool hasIcon;
     char iconPath[256];
     bool isFavorite;
+};
+
+struct FileItem {
+    char name[128];
+    bool isDir;
 };
 
 struct NexoraLncAppParam {
@@ -88,6 +99,15 @@ static AppScreen g_screen = SCREEN_HOME;
 static int g_homeIndex = 0;
 static int g_listIndex = 0;
 static int g_scrollOffset = 0;
+
+// File picker state
+static int g_pickerGameIdx = -1;
+static AppScreen g_pickerReturnScreen = SCREEN_LIBRARY;
+static char g_pickerDir[512] = "/data";
+static FileItem g_pickerItems[MAX_PICKER_ITEMS];
+static int g_pickerCount = 0;
+static int g_pickerIndex = 0;
+static int g_pickerScroll = 0;
 
 static uint8_t g_iconFileBuf[MAX_ICON_FILE_SIZE];
 static SDL_Texture* g_iconTex = nullptr;
@@ -311,6 +331,334 @@ static bool isLikelyTitleId(const char* name) {
     return true;
 }
 
+static bool strEndsWithCI(const char* str, const char* suffix) {
+    if (!str || !suffix) return false;
+    size_t len = strlen(str);
+    size_t slen = strlen(suffix);
+    if (slen > len) return false;
+    const char* p = str + (len - slen);
+    for (size_t i = 0; i < slen; i++) {
+        if (tolower((unsigned char)p[i]) != tolower((unsigned char)suffix[i])) return false;
+    }
+    return true;
+}
+
+static bool isImageFile(const char* name) {
+    return strEndsWithCI(name, ".png") ||
+           strEndsWithCI(name, ".jpg") ||
+           strEndsWithCI(name, ".jpeg") ||
+           strEndsWithCI(name, ".bmp");
+}
+
+static bool writeAllBytes(const char* dstPath, const uint8_t* data, size_t len) {
+    int fd = open(dstPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return false;
+    size_t written = 0;
+    bool ok = true;
+    while (written < len) {
+        ssize_t w = write(fd, data + written, len - written);
+        if (w <= 0) {
+            ok = false;
+            break;
+        }
+        written += (size_t)w;
+    }
+    close(fd);
+    return ok;
+}
+
+static bool copyFileBinary(const char* srcPath, const char* dstPath, uint64_t* outBytes) {
+    int inFd = open(srcPath, O_RDONLY);
+    if (inFd < 0) return false;
+    int outFd = open(dstPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (outFd < 0) {
+        close(inFd);
+        return false;
+    }
+
+    static uint8_t ioBuf[65536];
+    bool ok = true;
+    uint64_t copied = 0;
+    while (true) {
+        ssize_t r = read(inFd, ioBuf, sizeof(ioBuf));
+        if (r == 0) break;
+        if (r < 0) {
+            ok = false;
+            break;
+        }
+        ssize_t written = 0;
+        while (written < r) {
+            ssize_t w = write(outFd, ioBuf + written, (size_t)(r - written));
+            if (w <= 0) {
+                ok = false;
+                break;
+            }
+            written += w;
+        }
+        if (!ok) break;
+        copied += (uint64_t)r;
+    }
+
+    close(outFd);
+    close(inFd);
+    if (ok && outBytes) *outBytes += copied;
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in 512x512 Resize + PNG Encoder + DXT1 DDS Encoder (Zero dependencies)
+// ---------------------------------------------------------------------------
+static void writeU32BE(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFF);
+    p[1] = (uint8_t)((v >> 16) & 0xFF);
+    p[2] = (uint8_t)((v >> 8) & 0xFF);
+    p[3] = (uint8_t)(v & 0xFF);
+}
+
+static void writeU32LE(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+static uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
+        }
+    }
+    return crc;
+}
+
+static void appendPngChunk(uint8_t* out, size_t* pos, const char type[4], const uint8_t* data, size_t len) {
+    writeU32BE(out + *pos, (uint32_t)len);
+    *pos += 4;
+    size_t typeStart = *pos;
+    memcpy(out + *pos, type, 4);
+    *pos += 4;
+    if (len > 0 && data) {
+        memcpy(out + *pos, data, len);
+        *pos += len;
+    }
+    uint32_t crc = 0xFFFFFFFFU;
+    crc = crc32Update(crc, out + typeStart, 4 + len);
+    crc ^= 0xFFFFFFFFU;
+    writeU32BE(out + *pos, crc);
+    *pos += 4;
+}
+
+static uint8_t* encodePngRGBA(const uint8_t* rgba, int w, int h, size_t* outLen) {
+    size_t scanline = 1 + (size_t)w * 4;
+    size_t rawLen = scanline * (size_t)h;
+    size_t numBlocks = (rawLen + 65534) / 65535;
+    size_t zlibLen = 2 + numBlocks * 5 + rawLen + 4;
+    size_t maxPngLen = 8 + 25 + (12 + zlibLen) + 12;
+
+    uint8_t* raw = (uint8_t*)malloc(rawLen);
+    if (!raw) return nullptr;
+    for (int y = 0; y < h; y++) {
+        raw[y * scanline] = 0; // filter: None
+        memcpy(raw + y * scanline + 1, rgba + (size_t)y * (size_t)w * 4, (size_t)w * 4);
+    }
+
+    uint8_t* zlib = (uint8_t*)malloc(zlibLen);
+    if (!zlib) {
+        free(raw);
+        return nullptr;
+    }
+    size_t zp = 0;
+    zlib[zp++] = 0x78; // CMF
+    zlib[zp++] = 0x01; // FLG (no compression)
+
+    size_t off = 0;
+    while (off < rawLen) {
+        size_t chunk = rawLen - off;
+        if (chunk > 65535) chunk = 65535;
+        uint8_t bfinal = (off + chunk == rawLen) ? 1 : 0;
+        zlib[zp++] = bfinal;
+        uint16_t len16 = (uint16_t)chunk;
+        uint16_t nlen16 = (uint16_t)(~len16);
+        zlib[zp++] = (uint8_t)(len16 & 0xFF);
+        zlib[zp++] = (uint8_t)((len16 >> 8) & 0xFF);
+        zlib[zp++] = (uint8_t)(nlen16 & 0xFF);
+        zlib[zp++] = (uint8_t)((nlen16 >> 8) & 0xFF);
+        memcpy(zlib + zp, raw + off, chunk);
+        zp += chunk;
+        off += chunk;
+    }
+
+    // Adler-32
+    uint32_t s1 = 1, s2 = 0;
+    for (size_t i = 0; i < rawLen; i++) {
+        s1 = (s1 + raw[i]) % 65521U;
+        s2 = (s2 + s1) % 65521U;
+    }
+    writeU32BE(zlib + zp, (s2 << 16) | s1);
+    zp += 4;
+    free(raw);
+
+    uint8_t* png = (uint8_t*)malloc(maxPngLen);
+    if (!png) {
+        free(zlib);
+        return nullptr;
+    }
+    size_t pp = 0;
+    const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    memcpy(png + pp, sig, 8);
+    pp += 8;
+
+    uint8_t ihdr[13];
+    writeU32BE(ihdr + 0, (uint32_t)w);
+    writeU32BE(ihdr + 4, (uint32_t)h);
+    ihdr[8] = 8;  // bit depth
+    ihdr[9] = 6;  // RGBA
+    ihdr[10] = 0; // compression
+    ihdr[11] = 0; // filter
+    ihdr[12] = 0; // interlace
+    appendPngChunk(png, &pp, "IHDR", ihdr, 13);
+    appendPngChunk(png, &pp, "IDAT", zlib, zp);
+    appendPngChunk(png, &pp, "IEND", nullptr, 0);
+    free(zlib);
+
+    *outLen = pp;
+    return png;
+}
+
+static uint16_t packRgb565(int r, int g, int b) {
+    uint16_t r5 = (uint16_t)((r * 31 + 127) / 255);
+    uint16_t g6 = (uint16_t)((g * 63 + 127) / 255);
+    uint16_t b5 = (uint16_t)((b * 31 + 127) / 255);
+    return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+}
+
+static uint8_t* encodeDdsDxt1(const uint8_t* rgba, int w, int h, size_t* outLen) {
+    size_t blocksX = (size_t)(w / 4);
+    size_t blocksY = (size_t)(h / 4);
+    size_t dataLen = blocksX * blocksY * 8;
+    size_t totalLen = 128 + dataLen;
+
+    uint8_t* dds = (uint8_t*)calloc(1, totalLen);
+    if (!dds) return nullptr;
+
+    memcpy(dds, "DDS ", 4);
+    writeU32LE(dds + 4, 124);         // dwSize
+    writeU32LE(dds + 8, 0x00081007U); // CAPS|HEIGHT|WIDTH|PIXELFORMAT|LINEARSIZE
+    writeU32LE(dds + 12, (uint32_t)h);
+    writeU32LE(dds + 16, (uint32_t)w);
+    writeU32LE(dds + 20, (uint32_t)dataLen);
+    writeU32LE(dds + 76, 32);         // ddspf.dwSize
+    writeU32LE(dds + 80, 0x00000004U);// DDPF_FOURCC
+    memcpy(dds + 84, "DXT1", 4);
+    writeU32LE(dds + 108, 0x00001000U);// DDSCAPS_TEXTURE
+
+    uint8_t* dst = dds + 128;
+    for (size_t by = 0; by < blocksY; by++) {
+        for (size_t bx = 0; bx < blocksX; bx++) {
+            int minR = 255, minG = 255, minB = 255;
+            int maxR = 0, maxG = 0, maxB = 0;
+            int px[16][3];
+
+            for (int y = 0; y < 4; y++) {
+                for (int x = 0; x < 4; x++) {
+                    const uint8_t* p = rgba + (((by * 4 + (size_t)y) * (size_t)w) + (bx * 4 + (size_t)x)) * 4;
+                    int r = p[0], g = p[1], b = p[2];
+                    int i = y * 4 + x;
+                    px[i][0] = r; px[i][1] = g; px[i][2] = b;
+                    if (r < minR) minR = r; if (r > maxR) maxR = r;
+                    if (g < minG) minG = g; if (g > maxG) maxG = g;
+                    if (b < minB) minB = b; if (b > maxB) maxB = b;
+                }
+            }
+
+            uint16_t c0 = packRgb565(maxR, maxG, maxB);
+            uint16_t c1 = packRgb565(minR, minG, minB);
+            if (c0 < c1) {
+                uint16_t t = c0; c0 = c1; c1 = t;
+                int tr = maxR, tg = maxG, tb = maxB;
+                maxR = minR; maxG = minG; maxB = minB;
+                minR = tr; minG = tg; minB = tb;
+            }
+
+            int pal[4][3];
+            pal[0][0] = maxR; pal[0][1] = maxG; pal[0][2] = maxB;
+            pal[1][0] = minR; pal[1][1] = minG; pal[1][2] = minB;
+            if (c0 > c1) {
+                pal[2][0] = (2 * maxR + minR) / 3;
+                pal[2][1] = (2 * maxG + minG) / 3;
+                pal[2][2] = (2 * maxB + minB) / 3;
+                pal[3][0] = (maxR + 2 * minR) / 3;
+                pal[3][1] = (maxG + 2 * minG) / 3;
+                pal[3][2] = (maxB + 2 * minB) / 3;
+            } else {
+                pal[2][0] = (maxR + minR) / 2;
+                pal[2][1] = (maxG + minG) / 2;
+                pal[2][2] = (maxB + minB) / 2;
+                pal[3][0] = 0; pal[3][1] = 0; pal[3][2] = 0;
+            }
+
+            uint32_t indices = 0;
+            for (int i = 0; i < 16; i++) {
+                int best = 0;
+                int bestDist = 0x7FFFFFFF;
+                for (int k = 0; k < 4; k++) {
+                    int dr = px[i][0] - pal[k][0];
+                    int dg = px[i][1] - pal[k][1];
+                    int db = px[i][2] - pal[k][2];
+                    int dist = dr * dr + dg * dg + db * db;
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = k;
+                    }
+                }
+                indices |= ((uint32_t)best << (i * 2));
+            }
+
+            dst[0] = (uint8_t)(c0 & 0xFF);
+            dst[1] = (uint8_t)((c0 >> 8) & 0xFF);
+            dst[2] = (uint8_t)(c1 & 0xFF);
+            dst[3] = (uint8_t)((c1 >> 8) & 0xFF);
+            writeU32LE(dst + 4, indices);
+            dst += 8;
+        }
+    }
+
+    *outLen = totalLen;
+    return dds;
+}
+
+static void resizeRgbaBilinear(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) {
+    for (int y = 0; y < dh; y++) {
+        float fy = (dh > 1) ? ((float)y * (float)(sh - 1) / (float)(dh - 1)) : 0.0f;
+        int y0 = (int)fy;
+        int y1 = (y0 + 1 < sh) ? y0 + 1 : y0;
+        float wy = fy - (float)y0;
+        for (int x = 0; x < dw; x++) {
+            float fx = (dw > 1) ? ((float)x * (float)(sw - 1) / (float)(dw - 1)) : 0.0f;
+            int x0 = (int)fx;
+            int x1 = (x0 + 1 < sw) ? x0 + 1 : x0;
+            float wx = fx - (float)x0;
+
+            const uint8_t* p00 = src + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4;
+            const uint8_t* p10 = src + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4;
+            const uint8_t* p01 = src + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4;
+            const uint8_t* p11 = src + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4;
+            uint8_t* out = dst + ((size_t)y * (size_t)dw + (size_t)x) * 4;
+
+            for (int c = 0; c < 4; c++) {
+                float top = (float)p00[c] * (1.0f - wx) + (float)p10[c] * wx;
+                float bot = (float)p01[c] * (1.0f - wx) + (float)p11[c] * wx;
+                float v = top * (1.0f - wy) + bot * wy;
+                int iv = (int)(v + 0.5f);
+                if (iv < 0) iv = 0;
+                if (iv > 255) iv = 255;
+                out[c] = (uint8_t)iv;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Favorites storage (/data/nexora_favorites.txt)
 // ---------------------------------------------------------------------------
@@ -450,6 +798,7 @@ static bool parseParamSfo(const char* path, char* outTitle, size_t titleSz, char
 static void findBestIcon(const char* titleId, char* outPath, size_t outSz) {
     char cand[256];
     const char* fmts[] = {
+        "/data/nexora_icons/%s.png",
         "/user/appmeta/%s/icon0.png",
         "/user/appmeta/external/%s/icon0.png",
         "/system_data/priv/appmeta/%s/icon0.png",
@@ -503,7 +852,6 @@ static void enrichGameMetadata(GameEntry* ge) {
         }
     }
 
-    // Check patch param.sfo for newer update version (APP_VER)
     const char* patchSfoFmts[] = {
         "/system_data/priv/appmeta/patch/%s/param.sfo",
         "/user/patch/%s/sce_sys/param.sfo",
@@ -608,7 +956,7 @@ static void scanAllGames() {
 }
 
 // ---------------------------------------------------------------------------
-// Robust icon loader (PNG/JPEG via stb_image + SDL_CreateTextureFromSurface)
+// Robust icon loader (PNG/JPEG/BMP via stb_image + SDL_CreateTextureFromSurface)
 // ---------------------------------------------------------------------------
 static SDL_Texture* getIconTextureForGame(const GameEntry* ge) {
     if (!ge || !ge->hasIcon || !ge->iconPath[0]) {
@@ -687,6 +1035,193 @@ static SDL_Texture* getIconTextureForGame(const GameEntry* ge) {
 }
 
 // ---------------------------------------------------------------------------
+// File Picker (Left button -> replace ENTIRE PS4 system game icon)
+// ---------------------------------------------------------------------------
+static int compareFileItems(const void* a, const void* b) {
+    const FileItem* fa = (const FileItem*)a;
+    const FileItem* fb = (const FileItem*)b;
+    if (strcmp(fa->name, "..") == 0) return -1;
+    if (strcmp(fb->name, "..") == 0) return 1;
+    if (fa->isDir != fb->isDir) return fa->isDir ? -1 : 1;
+    return strcasecmp(fa->name, fb->name);
+}
+
+static void loadPickerDirectory(const char* path) {
+    snprintf(g_pickerDir, sizeof(g_pickerDir), "%s", path);
+    g_pickerCount = 0;
+    g_pickerIndex = 0;
+    g_pickerScroll = 0;
+
+    if (strcmp(g_pickerDir, "/") != 0) {
+        snprintf(g_pickerItems[g_pickerCount].name, sizeof(g_pickerItems[0].name), "..");
+        g_pickerItems[g_pickerCount].isDir = true;
+        g_pickerCount++;
+    }
+
+    DIR* dir = opendir(g_pickerDir);
+    if (!dir) return;
+
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != nullptr && g_pickerCount < MAX_PICKER_ITEMS) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+
+        char fullPath[768];
+        if (strcmp(g_pickerDir, "/") == 0) {
+            snprintf(fullPath, sizeof(fullPath), "/%s", ent->d_name);
+        } else {
+            snprintf(fullPath, sizeof(fullPath), "%s/%s", g_pickerDir, ent->d_name);
+        }
+
+        struct stat st;
+        if (stat(fullPath, &st) != 0) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            snprintf(g_pickerItems[g_pickerCount].name, sizeof(g_pickerItems[0].name), "%s", ent->d_name);
+            g_pickerItems[g_pickerCount].isDir = true;
+            g_pickerCount++;
+        } else if (S_ISREG(st.st_mode) && isImageFile(ent->d_name)) {
+            snprintf(g_pickerItems[g_pickerCount].name, sizeof(g_pickerItems[0].name), "%s", ent->d_name);
+            g_pickerItems[g_pickerCount].isDir = false;
+            g_pickerCount++;
+        }
+    }
+    closedir(dir);
+
+    if (g_pickerCount > 1) {
+        qsort(g_pickerItems, g_pickerCount, sizeof(FileItem), compareFileItems);
+    }
+}
+
+static void openFilePickerForGame(int gameIdx, AppScreen returnScreen) {
+    if (gameIdx < 0 || gameIdx >= g_gameCount) return;
+    g_pickerGameIdx = gameIdx;
+    g_pickerReturnScreen = returnScreen;
+    g_screen = SCREEN_FILE_PICKER;
+
+    if (dirExists("/mnt/usb0")) {
+        loadPickerDirectory("/mnt/usb0");
+    } else {
+        loadPickerDirectory("/data");
+    }
+}
+
+static void backupOriginalIconsOnce(const char* titleId, const char* metaDir) {
+    char bkpDir[256];
+    snprintf(bkpDir, sizeof(bkpDir), "%s/%s", ICON_BACKUP_DIR, titleId);
+    mkdirRecursive(bkpDir);
+
+    char srcPng[256], dstPng[256];
+    snprintf(srcPng, sizeof(srcPng), "%s/icon0.png", metaDir);
+    snprintf(dstPng, sizeof(dstPng), "%s/icon0.png", bkpDir);
+    if (fileReadable(srcPng) && !fileReadable(dstPng)) {
+        copyFileBinary(srcPng, dstPng, nullptr);
+    }
+
+    char srcDds[256], dstDds[256];
+    snprintf(srcDds, sizeof(srcDds), "%s/icon0.dds", metaDir);
+    snprintf(dstDds, sizeof(dstDds), "%s/icon0.dds", bkpDir);
+    if (fileReadable(srcDds) && !fileReadable(dstDds)) {
+        copyFileBinary(srcDds, dstDds, nullptr);
+    }
+}
+
+static void applyCustomGameIcon(const char* srcImagePath) {
+    if (g_pickerGameIdx < 0 || g_pickerGameIdx >= g_gameCount) return;
+    GameEntry* ge = &g_games[g_pickerGameIdx];
+
+    int fd = open(srcImagePath, O_RDONLY);
+    if (fd < 0) {
+        setToast("ERROR: CANNOT OPEN SELECTED IMAGE", true, 5000);
+        return;
+    }
+
+    size_t total = 0;
+    while (total < MAX_ICON_FILE_SIZE) {
+        ssize_t n = read(fd, g_iconFileBuf + total, MAX_ICON_FILE_SIZE - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+
+    int sw = 0, sh = 0, comp = 0;
+    unsigned char* srcPixels = stbi_load_from_memory(g_iconFileBuf, (int)total, &sw, &sh, &comp, 4);
+    if (!srcPixels || sw <= 0 || sh <= 0) {
+        if (srcPixels) stbi_image_free(srcPixels);
+        setToast("ERROR: FAILED TO DECODE IMAGE", true, 5000);
+        return;
+    }
+
+    uint8_t* icon512 = (uint8_t*)malloc((size_t)ICON_SIZE * (size_t)ICON_SIZE * 4);
+    if (!icon512) {
+        stbi_image_free(srcPixels);
+        setToast("ERROR: OUT OF MEMORY", true, 5000);
+        return;
+    }
+    resizeRgbaBilinear(srcPixels, sw, sh, icon512, ICON_SIZE, ICON_SIZE);
+    stbi_image_free(srcPixels);
+
+    size_t pngLen = 0, ddsLen = 0;
+    uint8_t* pngData = encodePngRGBA(icon512, ICON_SIZE, ICON_SIZE, &pngLen);
+    uint8_t* ddsData = encodeDdsDxt1(icon512, ICON_SIZE, ICON_SIZE, &ddsLen);
+    free(icon512);
+
+    if (!pngData || !ddsData) {
+        if (pngData) free(pngData);
+        if (ddsData) free(ddsData);
+        setToast("ERROR: FAILED TO ENCODE 512X512 ICON", true, 5000);
+        return;
+    }
+
+    // 1. Save local app cache copy
+    mkdirRecursive(CUSTOM_ICONS_DIR);
+    char localPng[256];
+    snprintf(localPng, sizeof(localPng), "%s/%s.png", CUSTOM_ICONS_DIR, ge->titleId);
+    writeAllBytes(localPng, pngData, pngLen);
+
+    // 2. Overwrite actual PS4 system appmeta icon0.png + icon0.dds
+    const char* metaFmts[] = {
+        "/user/appmeta/%s",
+        "/user/appmeta/external/%s",
+        "/system_data/priv/appmeta/%s",
+        "/system_data/priv/appmeta/external/%s"
+    };
+
+    int updatedDirs = 0;
+    for (size_t i = 0; i < sizeof(metaFmts) / sizeof(metaFmts[0]); i++) {
+        char metaDir[256];
+        snprintf(metaDir, sizeof(metaDir), metaFmts[i], ge->titleId);
+        if (!dirExists(metaDir)) continue;
+
+        backupOriginalIconsOnce(ge->titleId, metaDir);
+
+        char dstPng[288], dstDds[288];
+        snprintf(dstPng, sizeof(dstPng), "%s/icon0.png", metaDir);
+        snprintf(dstDds, sizeof(dstDds), "%s/icon0.dds", metaDir);
+
+        bool okPng = writeAllBytes(dstPng, pngData, pngLen);
+        bool okDds = writeAllBytes(dstDds, ddsData, ddsLen);
+        if (okPng || okDds) updatedDirs++;
+    }
+
+    free(pngData);
+    free(ddsData);
+
+    snprintf(ge->iconPath, sizeof(ge->iconPath), "%s", localPng);
+    ge->hasIcon = true;
+    clearIconTexture();
+
+    char msg[200];
+    if (updatedDirs > 0) {
+        snprintf(msg, sizeof(msg), "ICON CHANGED (%d LOC) - REBOOT PS4!", updatedDirs);
+        setToast(msg, false, 6500);
+    } else {
+        snprintf(msg, sizeof(msg), "PREVIEW SAVED (SYSTEM PATH LOCKED)");
+        setToast(msg, true, 5500);
+    }
+    g_screen = g_pickerReturnScreen;
+}
+
+// ---------------------------------------------------------------------------
 // REAL ACTION 1: Launch selected game (X button)
 // ---------------------------------------------------------------------------
 static void launchSelectedGame(const GameEntry* ge) {
@@ -749,44 +1284,6 @@ static void launchSelectedGame(const GameEntry* ge) {
 // ---------------------------------------------------------------------------
 // REAL ACTION 2: Export save data recursively (Triangle button)
 // ---------------------------------------------------------------------------
-static bool copyFileBinary(const char* srcPath, const char* dstPath, uint64_t* outBytes) {
-    int inFd = open(srcPath, O_RDONLY);
-    if (inFd < 0) return false;
-    int outFd = open(dstPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (outFd < 0) {
-        close(inFd);
-        return false;
-    }
-
-    static uint8_t ioBuf[65536];
-    bool ok = true;
-    uint64_t copied = 0;
-    while (true) {
-        ssize_t r = read(inFd, ioBuf, sizeof(ioBuf));
-        if (r == 0) break;
-        if (r < 0) {
-            ok = false;
-            break;
-        }
-        ssize_t written = 0;
-        while (written < r) {
-            ssize_t w = write(outFd, ioBuf + written, (size_t)(r - written));
-            if (w <= 0) {
-                ok = false;
-                break;
-            }
-            written += w;
-        }
-        if (!ok) break;
-        copied += (uint64_t)r;
-    }
-
-    close(outFd);
-    close(inFd);
-    if (ok && outBytes) *outBytes += copied;
-    return ok;
-}
-
 static void copyDirRecursive(const char* srcDir, const char* dstDir, int* outFiles, uint64_t* outBytes, int depth) {
     if (depth > 8) return;
     DIR* dir = opendir(srcDir);
@@ -1059,11 +1556,64 @@ static void renderListScreen(bool onlyFavs) {
 
         drawRect(rx + 30, ry + 706, rw - 60, 74, 22, 42, 72);
         drawBorder(rx + 30, ry + 706, rw - 60, 74, 0, 200, 255);
-        drawText("X: LAUNCH GAME   TRI: EXPORT SAVES", rx + 50, ry + 722, 2, 240, 248, 255);
-        drawText("SQUARE: TOGGLE FAVORITE", rx + 50, ry + 750, 2, 255, 220, 120);
+        drawText("X: LAUNCH   TRI: SAVES   LEFT: ICON", rx + 46, ry + 722, 2, 240, 248, 255);
+        drawText("SQUARE: TOGGLE FAVORITE", rx + 46, ry + 750, 2, 255, 220, 120);
     }
 
-    renderFooter("X LAUNCH   TRIANGLE SAVES   SQUARE FAV   O BACK   R1/L1 RESCAN");
+    renderFooter("X LAUNCH   LEFT CHANGE PS4 ICON   TRI SAVES   SQUARE FAV   O BACK");
+}
+
+static void renderFilePicker() {
+    renderHeader("CHANGE FULL PS4 GAME ICON (512X512 PNG+DDS)");
+
+    int px = 60, py = 155, pw = SCREEN_W - 120, ph = 810;
+    drawRect(px, py, pw, ph, 15, 24, 42);
+    drawBorder(px, py, pw, ph, 45, 85, 130);
+
+    const char* targetTitle = (g_pickerGameIdx >= 0 && g_pickerGameIdx < g_gameCount) ? g_games[g_pickerGameIdx].title : "";
+    const char* targetId = (g_pickerGameIdx >= 0 && g_pickerGameIdx < g_gameCount) ? g_games[g_pickerGameIdx].titleId : "";
+
+    char targetLine[192];
+    snprintf(targetLine, sizeof(targetLine), "GAME: %s (%s)", targetTitle, targetId);
+    drawTextClipped(targetLine, px + 30, py + 24, 3, 66, 0, 220, 255);
+
+    char pathLine[220];
+    snprintf(pathLine, sizeof(pathLine), "PATH: %s", g_pickerDir);
+    drawTextClipped(pathLine, px + 30, py + 62, 2, 92, 190, 220, 245);
+
+    drawRect(px + 24, py + 94, pw - 48, 2, 45, 85, 130);
+
+    if (g_pickerCount == 0) {
+        drawText("NO FOLDERS OR IMAGES HERE", px + 40, py + 150, 3, 255, 165, 110);
+        drawText("PUT PNG/JPG FILES ON USB0 OR /DATA", px + 40, py + 205, 2, 180, 205, 235);
+    } else {
+        int visibleRows = 10;
+        if (g_pickerIndex < g_pickerScroll) g_pickerScroll = g_pickerIndex;
+        if (g_pickerIndex >= g_pickerScroll + visibleRows) g_pickerScroll = g_pickerIndex - visibleRows + 1;
+
+        int rowH = 66;
+        for (int i = 0; i < visibleRows; i++) {
+            int pos = g_pickerScroll + i;
+            if (pos >= g_pickerCount) break;
+            const FileItem* item = &g_pickerItems[pos];
+            bool sel = (pos == g_pickerIndex);
+            int ryRow = py + 114 + i * rowH;
+
+            drawRect(px + 24, ryRow, pw - 48, rowH - 6, sel ? 28 : 20, sel ? 62 : 34, sel ? 105 : 58);
+            if (sel) drawRect(px + 24, ryRow, 8, rowH - 6, 0, 225, 255);
+
+            char label[180];
+            if (item->isDir) {
+                snprintf(label, sizeof(label), "[DIR] %s", item->name);
+                drawTextClipped(label, px + 50, ryRow + 20, 3, 66, 0, 220, 255);
+            } else {
+                snprintf(label, sizeof(label), "[IMG] %s", item->name);
+                drawTextClipped(label, px + 50, ryRow + 20, 3, 66, 120, 245, 185);
+            }
+        }
+    }
+
+    renderFooter("X APPLY TO PS4   SQUARE SWITCH USB/DATA   R1 REFRESH   O CANCEL");
 }
 
 static void renderSystemInfo() {
@@ -1095,8 +1645,11 @@ static void renderSystemInfo() {
     snprintf(b, sizeof(b), "SAVES OUT: %s", SAVE_BACKUP_INTERNAL);
     drawText(b, 100, 675, 2, 185, 210, 235);
 
+    snprintf(b, sizeof(b), "ICON BACKUPS: %s", ICON_BACKUP_DIR);
+    drawText(b, 100, 725, 2, 185, 210, 235);
+
     snprintf(b, sizeof(b), "USB0 MOUNTED: %s", dirExists("/mnt/usb0") ? "YES" : "NO");
-    drawText(b, 100, 730, 3, dirExists("/mnt/usb0") ? 80 : 255, dirExists("/mnt/usb0") ? 245 : 185, dirExists("/mnt/usb0") ? 170 : 110);
+    drawText(b, 100, 780, 3, dirExists("/mnt/usb0") ? 80 : 255, dirExists("/mnt/usb0") ? 245 : 185, dirExists("/mnt/usb0") ? 170 : 110);
 
     drawRect(980, 170, 880, 760, 15, 24, 42);
     drawBorder(980, 170, 880, 760, 45, 85, 130);
@@ -1139,115 +1692,33 @@ static void handleInput() {
         return;
     }
 
-    if (pressed & (ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_L1)) {
-        scanAllGames();
-        setToast("LIBRARY RESCANNED", false, 2500);
-        return;
-    }
-
-    if (g_screen == SCREEN_HOME) {
-        if (pressed & ORBIS_PAD_BUTTON_LEFT) {
-            g_homeIndex = (g_homeIndex + 2) % 3;
-        } else if (pressed & ORBIS_PAD_BUTTON_RIGHT) {
-            g_homeIndex = (g_homeIndex + 1) % 3;
-        } else if (pressed & ORBIS_PAD_BUTTON_CROSS) {
-            g_listIndex = 0;
-            g_scrollOffset = 0;
-            if (g_homeIndex == 0) g_screen = SCREEN_LIBRARY;
-            else if (g_homeIndex == 1) g_screen = SCREEN_FAVORITES;
-            else g_screen = SCREEN_SYSTEM;
-        }
-    } else if (g_screen == SCREEN_LIBRARY || g_screen == SCREEN_FAVORITES) {
-        bool onlyFavs = (g_screen == SCREEN_FAVORITES);
-        int indices[MAX_GAMES];
-        int total = buildFilteredIndices(indices, MAX_GAMES, onlyFavs);
-
+    if (g_screen == SCREEN_FILE_PICKER) {
         if (pressed & ORBIS_PAD_BUTTON_CIRCLE) {
-            g_screen = SCREEN_HOME;
+            g_screen = g_pickerReturnScreen;
             return;
         }
-        if (total == 0) return;
+        if (pressed & (ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_L1)) {
+            loadPickerDirectory(g_pickerDir);
+            return;
+        }
+        if (pressed & ORBIS_PAD_BUTTON_SQUARE) {
+            if (strncmp(g_pickerDir, "/mnt/usb0", 9) == 0) {
+                loadPickerDirectory("/data");
+            } else if (dirExists("/mnt/usb0")) {
+                loadPickerDirectory("/mnt/usb0");
+            } else {
+                setToast("USB0 NOT MOUNTED", true, 3000);
+            }
+            return;
+        }
+        if (g_pickerCount == 0) return;
 
         if (pressed & ORBIS_PAD_BUTTON_UP) {
-            g_listIndex = (g_listIndex > 0) ? g_listIndex - 1 : total - 1;
+            g_pickerIndex = (g_pickerIndex > 0) ? g_pickerIndex - 1 : g_pickerCount - 1;
         } else if (pressed & ORBIS_PAD_BUTTON_DOWN) {
-            g_listIndex = (g_listIndex + 1 < total) ? g_listIndex + 1 : 0;
+            g_pickerIndex = (g_pickerIndex + 1 < g_pickerCount) ? g_pickerIndex + 1 : 0;
         } else if (pressed & ORBIS_PAD_BUTTON_CROSS) {
-            launchSelectedGame(&g_games[indices[g_listIndex]]);
-        } else if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) {
-            exportSelectedGameSaves(&g_games[indices[g_listIndex]]);
-        } else if (pressed & ORBIS_PAD_BUTTON_SQUARE) {
-            const GameEntry* ge = &g_games[indices[g_listIndex]];
-            bool added = toggleFavoriteId(ge->titleId);
-            char msg[128];
-            snprintf(msg, sizeof(msg), "%s %s", added ? "ADDED TO FAVORITES:" : "REMOVED FROM FAVORITES:", ge->titleId);
-            setToast(msg, false, 2800);
-        }
-    } else if (g_screen == SCREEN_SYSTEM) {
-        if (pressed & ORBIS_PAD_BUTTON_CIRCLE) {
-            g_screen = SCREEN_HOME;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Entry Point
-// ---------------------------------------------------------------------------
-int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
-
-    g_unjailStatus = doUnjail();
-
-    sceUserServiceInitialize(nullptr);
-    sceUserServiceGetInitialUser(&g_userId);
-    scePadInit();
-    g_padHandle = scePadOpen(g_userId, 0, 0, nullptr);
-    memset(&g_padState, 0, sizeof(g_padState));
-
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-        return 1;
-    }
-
-    g_window = SDL_CreateWindow("NEXORA GAME STUDIO", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
-    if (!g_window) {
-        SDL_Quit();
-        return 1;
-    }
-
-    g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
-    if (!g_renderer) {
-        g_renderer = SDL_CreateRenderer(g_window, -1, 0);
-    }
-    if (!g_renderer) {
-        SDL_DestroyWindow(g_window);
-        SDL_Quit();
-        return 1;
-    }
-
-    scanAllGames();
-
-    while (g_running) {
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) g_running = false;
-        }
-
-        handleInput();
-
-        if (g_screen == SCREEN_HOME) renderHome();
-        else if (g_screen == SCREEN_LIBRARY) renderListScreen(false);
-        else if (g_screen == SCREEN_FAVORITES) renderListScreen(true);
-        else renderSystemInfo();
-
-        SDL_RenderPresent(g_renderer);
-        SDL_Delay(16);
-    }
-
-    clearIconTexture();
-    if (g_padHandle >= 0) scePadClose(g_padHandle);
-    SDL_DestroyRenderer(g_renderer);
-    SDL_DestroyWindow(g_window);
-    SDL_Quit();
-    return 0;
-}
+            const FileItem* item = &g_pickerItems[g_pickerIndex];
+            if (item->isDir) {
+                if (strcmp(item->name, "..") == 0) {
+                    char parent[512
