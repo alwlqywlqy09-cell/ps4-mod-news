@@ -1269,21 +1269,36 @@ static void launchGameByTitleId(const char* titleId) {
     param.user_id = (uint32_t)g_userId;
     param.check_flag = 1;
 
+    // Copy titleId first: calling launchGameByTitleId(g_lastPlayedId) would otherwise overlap src/dst in snprintf (UB/empty string)
+    char idCopy[16];
+    if (titleId != g_lastPlayedId) {
+        snprintf(idCopy, sizeof(idCopy), "%s", titleId);
+    } else {
+        memcpy(idCopy, g_lastPlayedId, sizeof(idCopy));
+        idCopy[sizeof(idCopy) - 1] = '\0';
+    }
+    if (idCopy[0] == '\0') {
+        setToast("INVALID TITLE ID", true, 3000);
+        return;
+    }
+
     // Persist LAST PLAYED before launch because PS4 suspends/closes homebrew immediately
-    snprintf(g_lastPlayedId, sizeof(g_lastPlayedId), "%s", titleId);
+    if (titleId != g_lastPlayedId && strcmp(g_lastPlayedId, idCopy) != 0) {
+        snprintf(g_lastPlayedId, sizeof(g_lastPlayedId), "%s", idCopy);
+    }
     saveConfig();
 
     const char* argv[] = { nullptr };
     int32_t ret = -1;
-    if (symLaunchSys) ret = ((LncLaunchFn)symLaunchSys)(titleId, argv, &param);
-    if ((ret < 0 || ((uint32_t)ret & 0x80000000U)) && symLaunchLnc) ret = ((LncLaunchFn)symLaunchLnc)(titleId, argv, &param);
+    if (symLaunchSys) ret = ((LncLaunchFn)symLaunchSys)(idCopy, argv, &param);
+    if ((ret < 0 || ((uint32_t)ret & 0x80000000U)) && symLaunchLnc) ret = ((LncLaunchFn)symLaunchLnc)(idCopy, argv, &param);
 
     char msg[160];
     if (ret < 0 || ((uint32_t)ret & 0x80000000U)) {
-        snprintf(msg, sizeof(msg), "LAUNCH %s FAILED: 0X%08X", titleId, (unsigned int)ret);
+        snprintf(msg, sizeof(msg), "LAUNCH %s FAILED: 0X%08X", idCopy, (unsigned int)ret);
         setToast(msg, true, 5500);
     } else {
-        snprintf(msg, sizeof(msg), "LAUNCHING %s...", titleId);
+        snprintf(msg, sizeof(msg), "LAUNCHING %s...", idCopy);
         setToast(msg, false, 3000);
     }
 }
