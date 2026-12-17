@@ -8,7 +8,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 #include <errno.h>
 
@@ -36,7 +35,7 @@ static const int MAX_SAVES_LIST = 256;
 static const int ICON_SIZE = 512;
 static const int PIC_W = 1920;
 static const int PIC_H = 1080;
-static const size_t MAX_IMAGE_FILE_SIZE = 6 * 1024 * 1024;
+static const size_t MAX_IMAGE_FILE_SIZE = 16 * 1024 * 1024;
 
 static const char* FAV_FILE_PATH = "/data/nexora_favorites.txt";
 static const char* CONFIG_FILE_PATH = "/data/nexora_config.txt";
@@ -348,6 +347,7 @@ static void saveConfig() {
     int fd = open(CONFIG_FILE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return;
     if (len > 0) write(fd, buf, (size_t)len);
+    fsync(fd);
     close(fd);
 }
 
@@ -653,28 +653,55 @@ static bool parseParamSfo(const char* path, char* outTitle, size_t titleSz, char
     return gotAny;
 }
 
+struct OrbisStatfs {
+    uint32_t f_version;
+    uint32_t f_type;
+    uint64_t f_flags;
+    uint64_t f_bsize;
+    uint64_t f_iosize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    int64_t  f_bavail;
+    uint8_t  _pad[2288];
+};
+
+static bool queryOrbisSpaceGB(const char* path, uint64_t* outTotalGB, uint64_t* outFreeGB) {
+    struct OrbisStatfs stfs;
+    memset(&stfs, 0, sizeof(stfs));
+    // FreeBSD/Orbis SYS_statfs = 396
+    int rc = syscall(396, path, &stfs);
+    if (rc != 0 || stfs.f_bsize == 0 || stfs.f_blocks == 0) return false;
+    uint64_t totalBytes = stfs.f_blocks * stfs.f_bsize;
+    uint64_t freeBlocks = (stfs.f_bavail > 0) ? (uint64_t)stfs.f_bavail : stfs.f_bfree;
+    uint64_t freeBytes = freeBlocks * stfs.f_bsize;
+    uint64_t totalGB = totalBytes / (1024ULL * 1024ULL * 1024ULL);
+    uint64_t freeGB = freeBytes / (1024ULL * 1024ULL * 1024ULL);
+    if (totalGB == 0 || totalGB > 32768 || freeGB > totalGB) return false;
+    *outTotalGB = totalGB;
+    *outFreeGB = freeGB;
+    return true;
+}
+
 static void refreshSystemStats(bool force) {
     uint32_t now = SDL_GetTicks();
     if (!force && (now - g_lastSysRefreshMs) < 3000) return;
     g_lastSysRefreshMs = now;
 
-    struct statvfs vfs;
-    if (statvfs("/user", &vfs) == 0 && vfs.f_blocks > 0) {
-        g_hddValid = true;
-        g_hddTotalGB = ((uint64_t)vfs.f_blocks * vfs.f_frsize) / (1024ULL * 1024ULL * 1024ULL);
-        g_hddFreeGB  = ((uint64_t)vfs.f_bavail * vfs.f_frsize) / (1024ULL * 1024ULL * 1024ULL);
-    } else g_hddValid = false;
-
-    if (dirExists("/mnt/usb0") && statvfs("/mnt/usb0", &vfs) == 0 && vfs.f_blocks > 0) {
-        g_usbValid = true;
-        g_usbTotalGB = ((uint64_t)vfs.f_blocks * vfs.f_frsize) / (1024ULL * 1024ULL * 1024ULL);
-        g_usbFreeGB  = ((uint64_t)vfs.f_bavail * vfs.f_frsize) / (1024ULL * 1024ULL * 1024ULL);
-    } else g_usbValid = false;
+    g_hddValid = queryOrbisSpaceGB("/user", &g_hddTotalGB, &g_hddFreeGB);
+    if (dirExists("/mnt/usb0")) g_usbValid = queryOrbisSpaceGB("/mnt/usb0", &g_usbTotalGB, &g_usbFreeGB);
+    else g_usbValid = false;
 
     if (strcmp(g_fwVersion, "UNKNOWN") == 0) {
-        uint32_t sysVer = 0;
-        if (parseParamSfo("/system/vsh/app/NPXS20001/sce_sys/param.sfo", nullptr, 0, nullptr, 0, nullptr, 0, &sysVer) && sysVer != 0) {
-            snprintf(g_fwVersion, sizeof(g_fwVersion), "%X.%02X", (sysVer >> 24) & 0xFF, (sysVer >> 16) & 0xFF);
+        OrbisKernelSwVersion sw;
+        memset(&sw, 0, sizeof(sw));
+        sw.Size = sizeof(sw);
+        if (sceKernelGetSystemSwVersion(&sw) == 0 && sw.VersionString[0] != '\0') {
+            sanitizeText(g_fwVersion, sizeof(g_fwVersion), sw.VersionString);
+        } else {
+            uint32_t sysVer = 0;
+            if (parseParamSfo("/system/vsh/app/NPXS20001/sce_sys/param.sfo", nullptr, 0, nullptr, 0, nullptr, 0, &sysVer) && sysVer != 0) {
+                snprintf(g_fwVersion, sizeof(g_fwVersion), "%X.%02X", (sysVer >> 24) & 0xFF, (sysVer >> 16) & 0xFF);
+            }
         }
     }
 
@@ -886,10 +913,20 @@ static bool writePngChunk(int fd, const char type[4], const uint8_t* data, uint3
     return (write(fd, crcBuf, 4) == 4);
 }
 static bool saveRgbaAsPng(const char* path, const uint8_t* rgba, int w, int h) {
-    size_t rowBytes = (size_t)w * 4 + 1, rawSize = rowBytes * (size_t)h;
+    // 24-bit RGB PNG (matches official PS4 icon0/pic0/pic1 spec and cuts size by 25%)
+    size_t rowBytes = (size_t)w * 3 + 1, rawSize = rowBytes * (size_t)h;
     uint8_t* raw = (uint8_t*)malloc(rawSize);
     if (!raw) return false;
-    for (int y = 0; y < h; y++) { raw[y * rowBytes] = 0; memcpy(raw + y * rowBytes + 1, rgba + (size_t)y * w * 4, (size_t)w * 4); }
+    for (int y = 0; y < h; y++) {
+        uint8_t* dstRow = raw + (size_t)y * rowBytes;
+        dstRow[0] = 0;
+        const uint8_t* srcRow = rgba + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            dstRow[1 + x * 3 + 0] = srcRow[x * 4 + 0];
+            dstRow[1 + x * 3 + 1] = srcRow[x * 4 + 1];
+            dstRow[1 + x * 3 + 2] = srcRow[x * 4 + 2];
+        }
+    }
     size_t numBlocks = (rawSize + 65534) / 65535, zlibSize = 2 + numBlocks * 5 + rawSize + 4;
     uint8_t* zbuf = (uint8_t*)malloc(zlibSize);
     if (!zbuf) { free(raw); return false; }
@@ -910,7 +947,7 @@ static bool saveRgbaAsPng(const char* path, const uint8_t* rgba, int w, int h) {
     if (fd < 0) { free(zbuf); return false; }
     static const uint8_t sig[8] = {137,80,78,71,13,10,26,10};
     bool ok = (write(fd, sig, 8) == 8);
-    if (ok) { uint8_t ihdr[13]; writeU32BE(ihdr, (uint32_t)w); writeU32BE(ihdr + 4, (uint32_t)h); ihdr[8]=8; ihdr[9]=6; ihdr[10]=ihdr[11]=ihdr[12]=0; ok = writePngChunk(fd, "IHDR", ihdr, 13); }
+    if (ok) { uint8_t ihdr[13]; writeU32BE(ihdr, (uint32_t)w); writeU32BE(ihdr + 4, (uint32_t)h); ihdr[8]=8; ihdr[9]=2; ihdr[10]=ihdr[11]=ihdr[12]=0; ok = writePngChunk(fd, "IHDR", ihdr, 13); }
     if (ok) ok = writePngChunk(fd, "IDAT", zbuf, (uint32_t)pos);
     if (ok) ok = writePngChunk(fd, "IEND", nullptr, 0);
     close(fd); free(zbuf);
@@ -1025,32 +1062,43 @@ static bool applyCustomImageToSystem(GameEntry* ge, const char* srcImagePath, Pi
             setToast(msg, false, 6000); return true;
         }
     } else {
-        char bkpPic1[320], bkpPic0[320], origPic1[256], origPic0[256], customPic[256];
+        char bkpPic1[320], bkpPic0[320], bkpDds1[320], bkpDds0[320], origPic1[256], origPic0[256], origDds1[256], origDds0[256], customPic[256];
         snprintf(bkpPic1, sizeof(bkpPic1), "%s/pic1.png", backupDir);
         snprintf(bkpPic0, sizeof(bkpPic0), "%s/pic0.png", backupDir);
+        snprintf(bkpDds1, sizeof(bkpDds1), "%s/pic1.dds", backupDir);
+        snprintf(bkpDds0, sizeof(bkpDds0), "%s/pic0.dds", backupDir);
         snprintf(origPic1, sizeof(origPic1), "/user/appmeta/%s/pic1.png", ge->titleId);
         snprintf(origPic0, sizeof(origPic0), "/user/appmeta/%s/pic0.png", ge->titleId);
+        snprintf(origDds1, sizeof(origDds1), "/user/appmeta/%s/pic1.dds", ge->titleId);
+        snprintf(origDds0, sizeof(origDds0), "/user/appmeta/%s/pic0.dds", ge->titleId);
         if (!fileReadable(bkpPic1) && fileReadable(origPic1)) copyFileBinary(origPic1, bkpPic1, nullptr);
         if (!fileReadable(bkpPic0) && fileReadable(origPic0)) copyFileBinary(origPic0, bkpPic0, nullptr);
+        if (!fileReadable(bkpDds1) && fileReadable(origDds1)) copyFileBinary(origDds1, bkpDds1, nullptr);
+        if (!fileReadable(bkpDds0) && fileReadable(origDds0)) copyFileBinary(origDds0, bkpDds0, nullptr);
 
         mkdirRecursive(CUSTOM_PICS_DIR);
         snprintf(customPic, sizeof(customPic), "%s/%s.png", CUSTOM_PICS_DIR, ge->titleId);
         bool savedLocal = saveRgbaAsPng(customPic, dstRgba, dw, dh);
         for (size_t i = 0; i < sizeof(targetDirs) / sizeof(targetDirs[0]); i++) {
-            char dPath[256], tPic1[320], tPic0[320];
+            char dPath[256], tPic1[320], tPic0[320], tDds1[320], tDds0[320];
             snprintf(dPath, sizeof(dPath), targetDirs[i], ge->titleId);
             if (!dirExists(dPath)) continue;
             snprintf(tPic1, sizeof(tPic1), "%s/pic1.png", dPath);
             snprintf(tPic0, sizeof(tPic0), "%s/pic0.png", dPath);
-            bool ok1 = saveRgbaAsPng(tPic1, dstRgba, dw, dh);
-            bool ok0 = saveRgbaAsPng(tPic0, dstRgba, dw, dh);
-            if (ok1 || ok0) replacedCount++;
+            snprintf(tDds1, sizeof(tDds1), "%s/pic1.dds", dPath);
+            snprintf(tDds0, sizeof(tDds0), "%s/pic0.dds", dPath);
+            bool ok = false;
+            ok |= saveRgbaAsPng(tPic1, dstRgba, dw, dh);
+            ok |= saveRgbaAsPng(tPic0, dstRgba, dw, dh);
+            ok |= saveRgbaAsDdsDxt1(tDds1, dstRgba, dw, dh);
+            ok |= saveRgbaAsDdsDxt1(tDds0, dstRgba, dw, dh);
+            if (ok) replacedCount++;
         }
         free(dstRgba);
         if (savedLocal || replacedCount > 0) {
             snprintf(ge->picPath, sizeof(ge->picPath), "%s", savedLocal ? customPic : origPic1);
             clearImageCaches();
-            char msg[180]; snprintf(msg, sizeof(msg), "SPLASH PIC0+PIC1 REPLACED (%d PATHS) - REBOOT PS4", replacedCount);
+            char msg[180]; snprintf(msg, sizeof(msg), "PIC0+PIC1 PNG/DDS REPLACED (%d PATHS) - REBOOT PS4", replacedCount);
             setToast(msg, false, 6000); return true;
         }
     }
@@ -1211,6 +1259,10 @@ static void launchGameByTitleId(const char* titleId) {
     param.user_id = (uint32_t)g_userId;
     param.check_flag = 1;
 
+    // Persist LAST PLAYED before launch because PS4 suspends/closes homebrew immediately
+    snprintf(g_lastPlayedId, sizeof(g_lastPlayedId), "%s", titleId);
+    saveConfig();
+
     const char* argv[] = { nullptr };
     int32_t ret = -1;
     if (symLaunchSys) ret = ((LncLaunchFn)symLaunchSys)(titleId, argv, &param);
@@ -1221,8 +1273,6 @@ static void launchGameByTitleId(const char* titleId) {
         snprintf(msg, sizeof(msg), "LAUNCH %s FAILED: 0X%08X", titleId, (unsigned int)ret);
         setToast(msg, true, 5500);
     } else {
-        snprintf(g_lastPlayedId, sizeof(g_lastPlayedId), "%s", titleId);
-        saveConfig();
         snprintf(msg, sizeof(msg), "LAUNCHING %s...", titleId);
         setToast(msg, false, 3000);
     }
@@ -1518,8 +1568,8 @@ static void renderListScreen(bool onlyFavs) {
         drawText("VERSION", rx + 286, ry + 84, 2, 145, 175, 210);
         drawText(selGe->version, rx + 286, ry + 112, 4, 80, 245, 175);
         char szBuf[48]; formatSize(computeGameSize(selGe), szBuf, sizeof(szBuf));
-        drawText("SIZE", rx + 286, ry + 174, 2, 145, 175, 210);
-        drawText(szBuf, rx + 286, ry + 202, 3, 240, 245, 255);
+        drawText("GAME SIZE", rx + 286, ry + 174, 2, 145, 175, 210);
+        drawText(szBuf, rx + 286, ry + 202, 3, 120, 245, 185);
         drawText("FAVORITE", rx + 286, ry + 252, 2, 145, 175, 210);
         drawText(selGe->isFavorite ? "YES" : "NO", rx + 286, ry + 280, 3, selGe->isFavorite ? 255 : 185, selGe->isFavorite ? 215 : 200, selGe->isFavorite ? 75 : 220);
 
