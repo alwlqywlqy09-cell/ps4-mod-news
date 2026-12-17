@@ -36,7 +36,7 @@ extern "C" {
 #undef pid_t
 }
 
-static const char* APP_VERSION_STR = "v01.02";
+static const char* APP_VERSION_STR = "v01.03";
 static const int SCREEN_W = 1920;
 static const int SCREEN_H = 1080;
 static const int MAX_GAMES = 256;
@@ -153,6 +153,8 @@ static int g_fanTargetC = 79;          // Safe range 60..80 (79 = PS4 default)
 static int g_fanLastRet = -999;        // 0 = applied OK
 static bool g_fanSupported = false;
 static const int FAN_PRESETS[5] = {60, 65, 70, 75, 79};
+static bool g_langAr = false;          // Auto-detected from PS4 system language (21 = Arabic)
+static int g_langUserOverride = -1;    // -1 = auto, 0 = EN, 1 = AR
 
 // Embedded Web Control Panel (http://<PS4_IP>:8080)
 static const int WEB_PORT = 8080;
@@ -282,22 +284,146 @@ static void drawBorder(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t
     SDL_RenderDrawRect(g_renderer, &rc);
 }
 
+// Crisp 5x7 Pixel Arabic Font (matches native retro pixel style!)
+static const uint8_t* findArabicGlyph(uint32_t cp) {
+    static const uint8_t G_BLANK[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+    static const uint8_t G_HAMZA[7] = {0x06,0x08,0x0E,0x08,0x00,0x00,0x00};
+    static const uint8_t G_ALIF[7]  = {0x04,0x04,0x04,0x04,0x04,0x04,0x00};
+    static const uint8_t G_BAA[7]   = {0x00,0x00,0x11,0x11,0x1F,0x00,0x04};
+    static const uint8_t G_TAA_M[7] = {0x0A,0x00,0x0E,0x11,0x11,0x0E,0x00};
+    static const uint8_t G_TAA[7]   = {0x0A,0x00,0x11,0x11,0x1F,0x00,0x00};
+    static const uint8_t G_THAA[7]  = {0x04,0x0A,0x11,0x11,0x1F,0x00,0x00};
+    static const uint8_t G_JEEM[7]  = {0x0E,0x02,0x0C,0x10,0x14,0x0E,0x00};
+    static const uint8_t G_HAA[7]   = {0x0E,0x02,0x0C,0x10,0x10,0x0E,0x00};
+    static const uint8_t G_KHAA[7]  = {0x04,0x0E,0x02,0x0C,0x10,0x0E,0x00};
+    static const uint8_t G_DAL[7]   = {0x00,0x06,0x02,0x02,0x0E,0x00,0x00};
+    static const uint8_t G_DHAL[7]  = {0x04,0x06,0x02,0x02,0x0E,0x00,0x00};
+    static const uint8_t G_RAA[7]   = {0x00,0x00,0x02,0x02,0x04,0x08,0x00};
+    static const uint8_t G_ZAA[7]   = {0x04,0x00,0x02,0x02,0x04,0x08,0x00};
+    static const uint8_t G_SEEN[7]  = {0x00,0x00,0x15,0x15,0x1F,0x08,0x06};
+    static const uint8_t G_SHEEN[7] = {0x04,0x0A,0x15,0x15,0x1F,0x08,0x06};
+    static const uint8_t G_SAD[7]   = {0x00,0x06,0x19,0x19,0x1E,0x08,0x06};
+    static const uint8_t G_DAD[7]   = {0x04,0x06,0x19,0x19,0x1E,0x08,0x06};
+    static const uint8_t G_TAA_E[7] = {0x08,0x08,0x0E,0x09,0x0F,0x00,0x00};
+    static const uint8_t G_ZAA_E[7] = {0x0A,0x08,0x0E,0x09,0x0F,0x00,0x00};
+    static const uint8_t G_AIN[7]   = {0x00,0x0E,0x08,0x0E,0x10,0x0E,0x00};
+    static const uint8_t G_GHAIN[7] = {0x04,0x0E,0x08,0x0E,0x10,0x0E,0x00};
+    static const uint8_t G_FAA[7]   = {0x04,0x0E,0x11,0x11,0x1F,0x00,0x00};
+    static const uint8_t G_QAF[7]   = {0x0A,0x0E,0x11,0x11,0x0E,0x00,0x00};
+    static const uint8_t G_KAF[7]   = {0x02,0x06,0x02,0x12,0x1E,0x00,0x00};
+    static const uint8_t G_LAM[7]   = {0x02,0x02,0x02,0x12,0x12,0x0C,0x00};
+    static const uint8_t G_MEEM[7]  = {0x00,0x00,0x06,0x09,0x0E,0x08,0x08};
+    static const uint8_t G_NOON[7]  = {0x04,0x00,0x11,0x11,0x11,0x0E,0x00};
+    static const uint8_t G_HAA_S[7] = {0x00,0x04,0x0A,0x0A,0x04,0x00,0x00};
+    static const uint8_t G_WAW[7]   = {0x00,0x06,0x0A,0x0E,0x04,0x08,0x00};
+    static const uint8_t G_YAA[7]   = {0x00,0x06,0x08,0x06,0x12,0x0C,0x0A};
+    static const uint8_t G_ALIFM[7] = {0x00,0x06,0x08,0x06,0x12,0x0C,0x00};
+    switch (cp) {
+        case 0x0621: return G_HAMZA;
+        case 0x0622: case 0x0623: case 0x0625: case 0x0627: return G_ALIF;
+        case 0x0624: return G_WAW;
+        case 0x0626: return G_YAA;
+        case 0x0628: return G_BAA;
+        case 0x0629: return G_TAA_M;
+        case 0x062A: return G_TAA;
+        case 0x062B: return G_THAA;
+        case 0x062C: return G_JEEM;
+        case 0x062D: return G_HAA;
+        case 0x062E: return G_KHAA;
+        case 0x062F: return G_DAL;
+        case 0x0630: return G_DHAL;
+        case 0x0631: return G_RAA;
+        case 0x0632: return G_ZAA;
+        case 0x0633: return G_SEEN;
+        case 0x0634: return G_SHEEN;
+        case 0x0635: return G_SAD;
+        case 0x0636: return G_DAD;
+        case 0x0637: return G_TAA_E;
+        case 0x0638: return G_ZAA_E;
+        case 0x0639: return G_AIN;
+        case 0x063A: return G_GHAIN;
+        case 0x0641: return G_FAA;
+        case 0x0642: return G_QAF;
+        case 0x0643: return G_KAF;
+        case 0x0644: return G_LAM;
+        case 0x0645: return G_MEEM;
+        case 0x0646: return G_NOON;
+        case 0x0647: return G_HAA_S;
+        case 0x0648: return G_WAW;
+        case 0x0649: return G_ALIFM;
+        case 0x064A: return G_YAA;
+        default: return G_BLANK;
+    }
+}
+
+static uint32_t nextUtf8Codepoint(const char** p) {
+    const unsigned char* s = (const unsigned char*)(*p);
+    if (!*s) return 0;
+    if (*s < 0x80) { (*p)++; return *s; }
+    if ((*s & 0xE0) == 0xC0 && s[1]) {
+        uint32_t cp = ((*s & 0x1F) << 6) | (s[1] & 0x3F);
+        (*p) += 2; return cp;
+    }
+    if ((*s & 0xF0) == 0xE0 && s[1] && s[2]) {
+        uint32_t cp = ((*s & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        (*p) += 3; return cp;
+    }
+    (*p)++; return '?';
+}
+
+static void drawGlyphRows(const uint8_t* rows, int x, int y, int scale) {
+    for (int row = 0; row < 7; row++) {
+        for (int col = 0; col < 5; col++) {
+            if (rows[row] & (1 << (4 - col))) {
+                SDL_Rect px = {x + col * scale, y + row * scale, scale, scale};
+                SDL_RenderFillRect(g_renderer, &px);
+            }
+        }
+    }
+}
+
 static void drawText(const char* text, int x, int y, int scale, uint8_t r, uint8_t g, uint8_t b) {
     if (!text) return;
     SDL_SetRenderDrawColor(g_renderer, r, g, b, 255);
-    int cx = x;
-    for (const char* p = text; *p; p++) {
-        if (*p == '\n') { cx = x; y += 9 * scale; continue; }
-        const uint8_t* rows = findGlyph(*p);
-        for (int row = 0; row < 7; row++) {
-            for (int col = 0; col < 5; col++) {
-                if (rows[row] & (1 << (4 - col))) {
-                    SDL_Rect px = {cx + col * scale, y + row * scale, scale, scale};
-                    SDL_RenderFillRect(g_renderer, &px);
+    uint32_t cps[192];
+    int count = 0;
+    bool hasArabic = false;
+    const char* p = text;
+    while (*p && count < 192) {
+        uint32_t cp = nextUtf8Codepoint(&p);
+        if (cp == '\n') {
+            int cx = x;
+            if (hasArabic) {
+                for (int i = count - 1; i >= 0; i--) {
+                    uint32_t c = cps[i];
+                    const uint8_t* rows = (c >= 0x0600 && c <= 0x06FF) ? findArabicGlyph(c) : findGlyph((char)(c < 128 ? c : ' '));
+                    drawGlyphRows(rows, cx, y, scale);
+                    cx += 6 * scale;
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    drawGlyphRows(findGlyph((char)(cps[i] < 128 ? cps[i] : ' ')), cx, y, scale);
+                    cx += 6 * scale;
                 }
             }
+            count = 0; hasArabic = false; y += 9 * scale; continue;
         }
-        cx += 6 * scale;
+        if (cp >= 0x0600 && cp <= 0x06FF) hasArabic = true;
+        cps[count++] = cp;
+    }
+    int cx = x;
+    if (hasArabic) {
+        for (int i = count - 1; i >= 0; i--) {
+            uint32_t c = cps[i];
+            const uint8_t* rows = (c >= 0x0600 && c <= 0x06FF) ? findArabicGlyph(c) : findGlyph((char)(c < 128 ? c : ' '));
+            drawGlyphRows(rows, cx, y, scale);
+            cx += 6 * scale;
+        }
+    } else {
+        for (int i = 0; i < count; i++) {
+            drawGlyphRows(findGlyph((char)(cps[i] < 128 ? cps[i] : ' ')), cx, y, scale);
+            cx += 6 * scale;
+        }
     }
 }
 
@@ -364,6 +490,9 @@ static void loadConfig() {
         } else if (strncmp(line, "FAN=", 4) == 0) {
             int ft = atoi(line + 4);
             if (ft >= 60 && ft <= 80) g_fanTargetC = ft;
+        } else if (strncmp(line, "LANG=", 5) == 0) {
+            if (strncmp(line + 5, "ar", 2) == 0) { g_langAr = true; g_langUserOverride = 1; }
+            else if (strncmp(line + 5, "en", 2) == 0) { g_langAr = false; g_langUserOverride = 0; }
         }
         line = strtok(nullptr, "\r\n");
     }
@@ -371,7 +500,7 @@ static void loadConfig() {
 
 static void saveConfig() {
     char buf[160];
-    int len = snprintf(buf, sizeof(buf), "THEME=%d\nLAST=%s\nFAN=%d\n", g_themeIdx, g_lastPlayedId, g_fanTargetC);
+    int len = snprintf(buf, sizeof(buf), "THEME=%d\nLAST=%s\nFAN=%d\nLANG=%s\n", g_themeIdx, g_lastPlayedId, g_fanTargetC, g_langAr ? "ar" : "en");
     int fd = open(CONFIG_FILE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return;
     if (len > 0) write(fd, buf, (size_t)len);
@@ -1402,6 +1531,28 @@ typedef int (*NetCtlGetInfoFn)(int code, void* info);
 typedef int (*NetInitFn)(void);
 static bool g_netInitDone = false;
 
+typedef int (*SysParamGetIntFn)(int paramId, int32_t* value);
+
+static void detectPs4SystemLanguage() {
+    if (g_langUserOverride >= 0) return;
+    int mod = sceKernelLoadStartModule("/system/common/lib/libSceSystemService.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (mod < 0) mod = sceKernelLoadStartModule("libSceSystemService.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (mod < 0) return;
+    void* sym = nullptr;
+    sceKernelDlsym(mod, "sceSystemServiceParamGetInt", &sym);
+    if (sym) {
+        int32_t lang = 1;
+        // 1 = ORBIS_SYSTEM_SERVICE_PARAM_ID_LANG, 21 = ORBIS_SYSTEM_PARAM_LANG_ARABIC
+        if (((SysParamGetIntFn)sym)(1, &lang) == 0) {
+            g_langAr = (lang == 21);
+        }
+    }
+}
+
+static const char* tr(const char* en, const char* ar) {
+    return g_langAr ? ar : en;
+}
+
 static void ensureNetInitialized() {
     if (g_netInitDone) return;
     g_netInitDone = true;
@@ -1983,6 +2134,40 @@ static void pollWebServer() {
         getQueryParam(query, "name", fname, sizeof(fname));
         const char* bodyStart = hdrEnd ? (hdrEnd + 4) : nullptr;
         handleWebUpload(cfd, req, n, bodyStart, fname);
+    } else if (strcmp(path, "/api/dpi") == 0) {
+        // Exact DirectPackageInstaller method: forward direct URL to PS4 Remote PKG Installer (127.0.0.1:12800)
+        char url[512] = "";
+        getQueryParam(query, "url", url, sizeof(url));
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (sfd < 0 || !url[0]) {
+            if (sfd >= 0) close(sfd);
+            const char* err = "{\"ok\":false,\"error\":\"invalid url or socket\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            struct sockaddr_in rpiAddr;
+            memset(&rpiAddr, 0, sizeof(rpiAddr));
+            rpiAddr.sin_family = AF_INET;
+            rpiAddr.sin_port = htons(12800);
+            rpiAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (connect(sfd, (struct sockaddr*)&rpiAddr, sizeof(rpiAddr)) != 0) {
+                close(sfd);
+                const char* err = "{\"ok\":false,\"error\":\"RPI port 12800 closed (open Remote PKG Installer or GoldHEN DPI)\"}";
+                sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
+            } else {
+                char body[640], reqPkt[900];
+                int bl = snprintf(body, sizeof(body), "{\"type\":\"direct\",\"packages\":[\"%s\"]}", url);
+                int rl = snprintf(reqPkt, sizeof(reqPkt),
+                    "POST /api/install HTTP/1.1\r\nHost: 127.0.0.1:12800\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                    bl, body);
+                sendAll(sfd, reqPkt, (size_t)rl);
+                char rpiResp[1024]; memset(rpiResp, 0, sizeof(rpiResp));
+                ssize_t rn = recv(sfd, rpiResp, sizeof(rpiResp) - 1, 0);
+                close(sfd);
+                const char* rBody = (rn > 0) ? strstr(rpiResp, "\r\n\r\n") : nullptr;
+                const char* outBody = rBody ? (rBody + 4) : "{\"ok\":true,\"sent\":true}";
+                sendHttpResponse(cfd, "200 OK", "application/json", outBody, strlen(outBody));
+            }
+        }
     } else if (strcmp(path, "/api/download") == 0) {
         char url[512] = "", fname[192] = "";
         getQueryParam(query, "url", url, sizeof(url));
@@ -2067,7 +2252,7 @@ static void pollWebServer() {
         static const char* html =
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1\">"
-            "<title>NEXORA Web Studio v01.02</title>"
+            "<title>NEXORA Web Studio v01.03</title>"
             "<style>"
             ":root{--bg:#070d19;--card:#0f192d;--brd:#233b63;--acc:#36d1ff;--ok:#3ff0a5;--warn:#ffd166;--err:#ff5c77;--txt:#eaf2ff;--mut:#8aa4cb}"
             "*{box-sizing:border-box}body{background:radial-gradient(circle at top,#102344,#070d19 60%);color:var(--txt);font-family:system-ui,-apple-system,sans-serif;margin:0;padding:12px;min-height:100vh}"
@@ -2088,7 +2273,7 @@ static void pollWebServer() {
             ".item .meta{font-size:11px;color:var(--mut)}.badge{font-size:10px;padding:2px 6px;border-radius:6px;background:#172d50;color:var(--acc)}"
             "#toast{position:sticky;top:8px;z-index:9;display:none;background:#132642;border:1px solid var(--warn);color:var(--warn);padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:10px}"
             "</style></head><body>"
-            "<div class=hdr><div class=brand>NEXORA WEB STUDIO</div><div><button id=langBtn style=\"flex:0;padding:4px 9px;font-size:11px;margin-inline-end:6px\" onclick=toggleLang()>AR/EN</button><span class=ver>v01.02</span></div></div>"
+            "<div class=hdr><div class=brand>NEXORA WEB STUDIO</div><div><button id=langBtn style=\"flex:0;padding:4px 9px;font-size:11px;margin-inline-end:6px\" onclick=toggleLang()>AR/EN</button><span class=ver>v01.03</span></div></div>"
             "<div id=toast></div>"
 
             "<div class=card><h2>Live Console Monitor</h2><div class=grid>"
@@ -2102,7 +2287,7 @@ static void pollWebServer() {
 
             "<div class=card><h2>Direct PKG URL Download</h2>"
             "<input type=url id=u placeholder=\"https://example.com/homebrew.pkg\">"
-            "<button class=g style=width:100% onclick=dl()>DOWNLOAD &amp; INSTALL TO PS4</button>"
+            "<div class=btns><button class=g onclick=dl()>DOWNLOAD &amp; INSTALL</button><button onclick=dpi()>DPI / RPI (12800)</button></div>"
             "<div class=barWrap><div class=bar id=b_dl></div></div>"
             "<div class=barText><span id=t_dl_stage>Idle</span><span id=t_dl_pct>0%</span></div></div>"
 
@@ -2149,6 +2334,7 @@ static void pollWebServer() {
             "document.getElementById('t_dl_pct').textContent=d.dl_total>0?pct.toFixed(0)+'%':'...';}"
             "}catch(e){}}"
             "async function setFan(t){const d=await (await fetch('/api/fan?temp='+t)).json();toast(d.ok?'Fan threshold set to '+d.fan+' C':'Fan error: '+d.ret,!d.ok);stat();}"
+            "async function dpi(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}toast('Sending URL to PS4 DPI/RPI (12800)...');try{const d=await (await fetch('/api/dpi?url='+encodeURIComponent(u))).json();toast(d.error?d.error:'Sent! Check PS4 Notifications',!!d.error);}catch(e){toast('DPI error: '+e.message,true);}}"
             "async function dl(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}"
             "document.getElementById('b_dl').style.width='10%';document.getElementById('t_dl_stage').textContent='Connecting...';toast('Downloading directly to PS4...');"
             "try{const d=await (await fetch('/api/download?url='+encodeURIComponent(u))).json();"
@@ -2442,7 +2628,9 @@ static void renderHome() {
     drawText("YOUR GAMES. YOUR SPACE.", 60, 212, 6, 240, 245, 255);
 
     const char* tags[4]   = {"01 LIBRARY", "02 FAVORITES", "03 PKG & SAVES", "04 SYSTEM"};
-    const char* titles[4] = {"GAMES", "FAVORITES", "PKG/SAVES", "SYSTEM"};
+    const char* titlesEn[4] = {"GAMES", "FAVORITES", "PKG/SAVES", "SYSTEM"};
+    const char* titlesAr[4] = {"الالعاب", "المفضلة", "حزم وتخزين", "النظام"};
+    const char** titles = g_langAr ? titlesAr : titlesEn;
     const char* descs[4]  = {"LAUNCH, ICONS, PIC1", "YOUR STARRED TITLES", "INSTALL PKG & MANAGE", "TEMP, HDD, FW & DS4"};
     int cardW = 420, cardH = 290, gap = 40, startX = 60, startY = 315;
     for (int i = 0; i < 4; i++) {
@@ -2714,7 +2902,7 @@ static void renderSystemInfo() {
     drawText(b, 1045, 804, 3, g_webRunning ? 80 : 255, g_webRunning ? 245 : 140, g_webRunning ? 170 : 120);
     drawText("PRESS L2 TO START / STOP ANDROID WEB PANEL", 1045, 842, 2, 185, 215, 245);
 
-    renderFooter("L/R FAN   L2 WEB   TRI BACKUP ALL   SQ THEME   O BACK   OPTIONS EXIT");
+    renderFooter(tr("L/R FAN  L2 WEB  R2 LANG  TRI BACKUP  SQ THEME  O BACK", "L/R مروحة  L2 ويب  R2 لغة  TRI نسخ  SQ ثيم  O رجوع"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2923,6 +3111,12 @@ static void handleInput() {
             } else setToast("WEB PANEL START FAILED", true, 4000);
         }
         else if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) exportAllGamesSaves();
+        else if (pressed & ORBIS_PAD_BUTTON_R2) {
+            g_langAr = !g_langAr;
+            g_langUserOverride = g_langAr ? 1 : 0;
+            saveConfig();
+            setToast(g_langAr ? "LANGUAGE: ARABIC (PIXEL)" : "LANGUAGE: ENGLISH", false, 2500);
+        }
         else if (pressed & ORBIS_PAD_BUTTON_SQUARE) {
             g_themeIdx = (g_themeIdx + 1) % 4; saveConfig();
             char msg[64]; snprintf(msg, sizeof(msg), "THEME: %s", T().name); setToast(msg, false, 2000);
@@ -2941,7 +3135,7 @@ int main(int argc, char* argv[]) {
     memset(&g_padState, 0, sizeof(g_padState));
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) cleanExitToHome();
-    g_window = SDL_CreateWindow("NEXORA GAME STUDIO v01.02", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
+    g_window = SDL_CreateWindow("NEXORA GAME STUDIO v01.03", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
     if (!g_window) cleanExitToHome();
     g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
     if (!g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, 0);
@@ -2955,6 +3149,7 @@ int main(int argc, char* argv[]) {
     mkdirRecursive(WEB_UPLOAD_DIR);
     mkdirRecursive(NEXORA_PKGS_DIR);
     loadConfig();
+    detectPs4SystemLanguage();
     // Web Panel starts on demand (L2 in SYSTEM INFO) so startup stays 100% safe
     scanAllGames();
     refreshSystemStats(true);
