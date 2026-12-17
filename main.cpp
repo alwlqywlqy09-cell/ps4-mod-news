@@ -10,6 +10,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#include <stb/stb_image.h>
+
 #define pid_t jbc_pid_t
 extern "C" {
 #include "jailbreak.h"
@@ -33,8 +38,8 @@ struct GameEntry {
     char titleId[16];
     char title[64];
     char version[16];
-    char category[8];
     char sourcePath[128];
+    char iconPath[256];
     bool favorite;
 };
 
@@ -45,6 +50,10 @@ static int g_favCount = 0;
 static char g_lastScanSource[64] = "NONE";
 static int g_scannedDirs = 0;
 static int g_unjailStatus = -99;
+static int g_sfoOkCount = 0;
+
+static SDL_Texture* g_previewTex = nullptr;
+static char g_previewTitleId[16] = "";
 
 static int tryUnjail() {
     struct jbc_cred cr;
@@ -169,6 +178,71 @@ static void strokeRect(SDL_Renderer* r, int x, int y, int w, int h, int thicknes
     }
 }
 
+static bool fileExists(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        close(fd);
+        return true;
+    }
+    return false;
+}
+
+static SDL_Texture* loadPngTexture(SDL_Renderer* r, const char* path) {
+    if (!path || path[0] == '\0') return nullptr;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return nullptr;
+
+    off_t fsize = lseek(fd, 0, SEEK_END);
+    if (fsize <= 0 || fsize > 4 * 1024 * 1024) {
+        close(fd);
+        return nullptr;
+    }
+    lseek(fd, 0, SEEK_SET);
+
+    uint8_t* raw = (uint8_t*)malloc((size_t)fsize);
+    if (!raw) {
+        close(fd);
+        return nullptr;
+    }
+    size_t total = 0;
+    while (total < (size_t)fsize) {
+        ssize_t n = read(fd, raw + total, (size_t)fsize - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+
+    int w = 0, h = 0, comp = 0;
+    unsigned char* pixels = stbi_load_from_memory(raw, (int)total, &w, &h, &comp, 4);
+    free(raw);
+    if (!pixels || w <= 0 || h <= 0) {
+        if (pixels) stbi_image_free(pixels);
+        return nullptr;
+    }
+
+    SDL_Texture* tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (tex) {
+        SDL_UpdateTexture(tex, nullptr, pixels, w * 4);
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    }
+    stbi_image_free(pixels);
+    return tex;
+}
+
+static void updatePreviewIcon(SDL_Renderer* r, const GameEntry* g) {
+    if (!g) return;
+    if (strcmp(g_previewTitleId, g->titleId) == 0) return;
+
+    if (g_previewTex) {
+        SDL_DestroyTexture(g_previewTex);
+        g_previewTex = nullptr;
+    }
+    snprintf(g_previewTitleId, sizeof(g_previewTitleId), "%s", g->titleId);
+    if (g->iconPath[0] != '\0') {
+        g_previewTex = loadPngTexture(r, g->iconPath);
+    }
+}
+
 static void rebuildFavList() {
     g_favCount = 0;
     for (int i = 0; i < g_gameCount; ++i) {
@@ -217,7 +291,7 @@ static uint16_t readU16LE(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
-static bool parseParamSfo(const char* path, GameEntry* entry) {
+static bool parseParamSfo(const char* path, GameEntry* entry, bool onlyVersionIfSet) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
 
@@ -235,6 +309,10 @@ static bool parseParamSfo(const char* path, GameEntry* entry) {
     if (entryCount > 256 || keyTableStart >= (uint32_t)sz || dataTableStart >= (uint32_t)sz) return false;
 
     bool foundAny = false;
+    char parsedTitle[64] = "";
+    char parsedVer[16] = "";
+    char parsedMainVer[16] = "";
+
     for (uint32_t i = 0; i < entryCount; ++i) {
         size_t off = 20 + (size_t)i * 16;
         if (off + 16 > (size_t)sz) break;
@@ -253,36 +331,40 @@ static bool parseParamSfo(const char* path, GameEntry* entry) {
 
         if (strcmp(key, "TITLE") == 0 && copyLen > 0) {
             size_t dst = 0;
-            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->title) - 1; ++k) {
+            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(parsedTitle) - 1; ++k) {
                 char ch = val[k];
                 if (ch == '\n' || ch == '\r') ch = ' ';
-                if (ch >= 32 && ch <= 126) entry->title[dst++] = ch;
+                if (ch >= 32 && ch <= 126) parsedTitle[dst++] = ch;
             }
-            entry->title[dst] = '\0';
-            if (dst > 0) foundAny = true;
-        } else if (strcmp(key, "TITLE_ID") == 0 && copyLen > 0) {
-            size_t dst = 0;
-            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->titleId) - 1; ++k) {
-                if (val[k] >= 32 && val[k] <= 126) entry->titleId[dst++] = val[k];
-            }
-            entry->titleId[dst] = '\0';
-            if (dst > 0) foundAny = true;
+            parsedTitle[dst] = '\0';
         } else if (strcmp(key, "APP_VER") == 0 && copyLen > 0) {
             size_t dst = 0;
-            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(entry->version) - 1; ++k) {
-                if (val[k] >= 32 && val[k] <= 126) entry->version[dst++] = val[k];
+            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(parsedVer) - 1; ++k) {
+                if (val[k] >= 32 && val[k] <= 126) parsedVer[dst++] = val[k];
             }
-            entry->version[dst] = '\0';
+            parsedVer[dst] = '\0';
+        } else if (strcmp(key, "VERSION") == 0 && copyLen > 0) {
+            size_t dst = 0;
+            for (size_t k = 0; k < copyLen && val[k] != '\0' && dst < sizeof(parsedMainVer) - 1; ++k) {
+                if (val[k] >= 32 && val[k] <= 126) parsedMainVer[dst++] = val[k];
+            }
+            parsedMainVer[dst] = '\0';
+        }
+    }
+
+    if (!onlyVersionIfSet && parsedTitle[0] != '\0') {
+        snprintf(entry->title, sizeof(entry->title), "%s", parsedTitle);
+        foundAny = true;
+    }
+
+    const char* bestVer = (parsedVer[0] != '\0') ? parsedVer : parsedMainVer;
+    if (bestVer[0] != '\0') {
+        if (!onlyVersionIfSet || strcmp(bestVer, entry->version) > 0) {
+            snprintf(entry->version, sizeof(entry->version), "%s", bestVer);
+            foundAny = true;
         }
     }
     return foundAny;
-}
-
-static bool hasTitleId(const char* id) {
-    for (int i = 0; i < g_gameCount; ++i) {
-        if (strcmp(g_games[i].titleId, id) == 0) return true;
-    }
-    return false;
 }
 
 static bool isLikelyTitleId(const char* name) {
@@ -295,7 +377,67 @@ static bool isLikelyTitleId(const char* name) {
             strncmp(name, "SLES", 4) == 0);
 }
 
-static void scanDirectory(const char* basePath, bool hasSceSys) {
+static bool hasTitleId(const char* id) {
+    for (int i = 0; i < g_gameCount; ++i) {
+        if (strcmp(g_games[i].titleId, id) == 0) return true;
+    }
+    return false;
+}
+
+static void findGameMetadata(GameEntry* e) {
+    const char* id = e->titleId;
+    char p[256];
+
+    // 1. Check all possible param.sfo locations (system_data holds the real title & update version)
+    const char* sfoCandidates[] = {
+        "/system_data/priv/appmeta/%s/param.sfo",
+        "/system_data/priv/appmeta/external/%s/param.sfo",
+        "/user/appmeta/%s/param.sfo",
+        "/user/appmeta/external/%s/param.sfo",
+        "/user/app/%s/sce_sys/param.sfo",
+        "/mnt/ext0/user/app/%s/sce_sys/param.sfo"
+    };
+
+    bool gotMeta = false;
+    for (int i = 0; i < 6; ++i) {
+        snprintf(p, sizeof(p), sfoCandidates[i], id);
+        if (parseParamSfo(p, e, false)) {
+            gotMeta = true;
+            snprintf(e->sourcePath, sizeof(e->sourcePath), "%s", (i < 2) ? "/SYSTEM_DATA/PRIV/APPMETA" : "/USER/APPMETA");
+            break;
+        }
+    }
+    if (gotMeta) g_sfoOkCount++;
+
+    // 2. Check patch param.sfo to pick up newer update version if present
+    const char* patchCandidates[] = {
+        "/system_data/priv/appmeta/patch/%s/param.sfo",
+        "/user/patch/%s/sce_sys/param.sfo",
+        "/mnt/ext0/user/patch/%s/sce_sys/param.sfo"
+    };
+    for (int i = 0; i < 3; ++i) {
+        snprintf(p, sizeof(p), patchCandidates[i], id);
+        parseParamSfo(p, e, true);
+    }
+
+    // 3. Find icon0.png
+    const char* iconCandidates[] = {
+        "/user/appmeta/%s/icon0.png",
+        "/user/appmeta/external/%s/icon0.png",
+        "/system_data/priv/appmeta/%s/icon0.png",
+        "/system_data/priv/appmeta/external/%s/icon0.png",
+        "/user/app/%s/sce_sys/icon0.png"
+    };
+    for (int i = 0; i < 5; ++i) {
+        snprintf(p, sizeof(p), iconCandidates[i], id);
+        if (fileExists(p)) {
+            snprintf(e->iconPath, sizeof(e->iconPath), "%s", p);
+            break;
+        }
+    }
+}
+
+static void scanIdsFromDir(const char* basePath) {
     DIR* d = opendir(basePath);
     if (!d) return;
 
@@ -307,9 +449,9 @@ static void scanDirectory(const char* basePath, bool hasSceSys) {
     while ((ent = readdir(d)) != NULL && g_gameCount < MAX_GAMES) {
         const char* name = ent->d_name;
         if (name[0] == '.') continue;
-        if (strlen(name) < 4) continue;
-
         g_scannedDirs++;
+
+        if (!isLikelyTitleId(name)) continue;
         if (hasTitleId(name)) continue;
 
         GameEntry e;
@@ -317,29 +459,12 @@ static void scanDirectory(const char* basePath, bool hasSceSys) {
         snprintf(e.titleId, sizeof(e.titleId), "%s", name);
         snprintf(e.title, sizeof(e.title), "%s", name);
         snprintf(e.version, sizeof(e.version), "01.00");
-        snprintf(e.category, sizeof(e.category), "GD");
         snprintf(e.sourcePath, sizeof(e.sourcePath), "%s", basePath);
+        e.iconPath[0] = '\0';
         e.favorite = false;
 
-        char sfoPath[256];
-        bool ok = false;
-        if (hasSceSys) {
-            snprintf(sfoPath, sizeof(sfoPath), "%s/%s/sce_sys/param.sfo", basePath, name);
-            ok = parseParamSfo(sfoPath, &e);
-        } else {
-            snprintf(sfoPath, sizeof(sfoPath), "%s/%s/param.sfo", basePath, name);
-            ok = parseParamSfo(sfoPath, &e);
-            if (!ok) {
-                snprintf(sfoPath, sizeof(sfoPath), "%s/%s/sce_sys/param.sfo", basePath, name);
-                ok = parseParamSfo(sfoPath, &e);
-            }
-        }
-
-        if (ok || isLikelyTitleId(name)) {
-            if (!hasTitleId(e.titleId)) {
-                g_games[g_gameCount++] = e;
-            }
-        }
+        findGameMetadata(&e);
+        g_games[g_gameCount++] = e;
     }
     closedir(d);
 }
@@ -360,13 +485,20 @@ static void scanInstalledGames() {
     g_gameCount = 0;
     g_favCount = 0;
     g_scannedDirs = 0;
+    g_sfoOkCount = 0;
+    g_previewTitleId[0] = '\0';
+    if (g_previewTex) {
+        SDL_DestroyTexture(g_previewTex);
+        g_previewTex = nullptr;
+    }
     snprintf(g_lastScanSource, sizeof(g_lastScanSource), "NONE");
 
-    scanDirectory("/user/appmeta", false);
-    scanDirectory("/user/appmeta/external", false);
-    scanDirectory("/user/app", true);
-    scanDirectory("/mnt/ext0/user/app", true);
-    scanDirectory("/mnt/ext0/user/appmeta", false);
+    scanIdsFromDir("/system_data/priv/appmeta");
+    scanIdsFromDir("/system_data/priv/appmeta/external");
+    scanIdsFromDir("/user/appmeta");
+    scanIdsFromDir("/user/appmeta/external");
+    scanIdsFromDir("/user/app");
+    scanIdsFromDir("/mnt/ext0/user/app");
 
     sortGames();
     loadFavorites();
@@ -432,7 +564,7 @@ int main(int argc, char* argv[]) {
     bool padConnected = false;
     bool running = true;
     char statusMsg[64];
-    snprintf(statusMsg, sizeof(statusMsg), (g_unjailStatus == 0) ? "UNJAIL OK - %d GAMES" : "UNJAIL ERR %d", (g_unjailStatus == 0) ? g_gameCount : g_unjailStatus);
+    snprintf(statusMsg, sizeof(statusMsg), (g_unjailStatus == 0) ? "FOUND %d GAMES (%d META OK)" : "UNJAIL ERR %d", (g_unjailStatus == 0) ? g_gameCount : g_unjailStatus, g_sfoOkCount);
     uint32_t statusTimer = SDL_GetTicks();
 
     OrbisPadData padData;
@@ -469,7 +601,7 @@ int main(int argc, char* argv[]) {
             scanInstalledGames();
             libCursor = 0; libScroll = 0;
             favCursor = 0; favScroll = 0;
-            snprintf(statusMsg, sizeof(statusMsg), "RESCANNED: %d GAMES", g_gameCount);
+            snprintf(statusMsg, sizeof(statusMsg), "RESCANNED: %d GAMES (%d META)", g_gameCount, g_sfoOkCount);
             statusTimer = SDL_GetTicks();
         }
 
@@ -581,11 +713,13 @@ int main(int argc, char* argv[]) {
             strokeRect(renderer, 80, 720, 1760, 185, 2, 45, 58, 82);
 
             drawText(renderer, "QUICK STATUS", 116, 748, 3, 56, 189, 248);
-            drawText(renderer, "APPLICATION", 116, 805, 2, 148, 163, 184);
-            drawText(renderer, "NEXORA GAME STUDIO", 116, 838, 3, 248, 250, 252);
+            drawText(renderer, "METADATA READ", 116, 805, 2, 148, 163, 184);
+            char metaBuf[48];
+            snprintf(metaBuf, sizeof(metaBuf), "%d / %d TITLES", g_sfoOkCount, g_gameCount);
+            drawText(renderer, metaBuf, 116, 838, 3, 52, 211, 153);
 
             drawText(renderer, "SCAN SOURCE", 760, 805, 2, 148, 163, 184);
-            drawTextMax(renderer, g_lastScanSource, 760, 838, 3, 22, 52, 211, 153);
+            drawTextMax(renderer, g_lastScanSource, 760, 838, 3, 24, 52, 211, 153);
 
             drawText(renderer, "CONTROLLER", 1360, 805, 2, 148, 163, 184);
             drawText(renderer, padConnected ? "DUALSHOCK 4 CONNECTED" : "NATIVE PAD ACTIVE", 1360, 838, 3, 248, 250, 252);
@@ -599,9 +733,10 @@ int main(int argc, char* argv[]) {
             drawText(renderer, isFavView ? "FAVORITE GAMES" : "GAME LIBRARY", 80, 168, 4, 248, 250, 252);
 
             char infoLine[80];
-            snprintf(infoLine, sizeof(infoLine), "SHOWING %d TITLES  SOURCE: %s", total, g_lastScanSource);
+            snprintf(infoLine, sizeof(infoLine), "SHOWING %d TITLES  |  METADATA OK: %d", total, g_sfoOkCount);
             drawText(renderer, infoLine, 80, 214, 2, 148, 163, 184);
 
+            // Left Game List
             fillRect(renderer, 80, 252, 1080, 668, 19, 28, 46);
             strokeRect(renderer, 80, 252, 1080, 668, 2, 45, 58, 82);
 
@@ -626,34 +761,48 @@ int main(int argc, char* argv[]) {
                         drawText(renderer, "*", 116, ry + 20, 3, 251, 191, 36);
                     }
                     drawTextMax(renderer, g->title, 152, ry + 18, 3, 30, sel ? 255 : 226, sel ? 255 : 232, sel ? 255 : 240);
-                    drawText(renderer, g->titleId, 860, ry + 20, 2, 56, 189, 248);
-                    drawText(renderer, g->version, 1020, ry + 20, 2, 148, 163, 184);
+                    drawText(renderer, g->titleId, 830, ry + 20, 2, 56, 189, 248);
+                    drawText(renderer, g->version, 1015, ry + 20, 2, 52, 211, 153);
                 }
             }
 
+            // Right Details + Real Game Cover Icon
             fillRect(renderer, 1200, 252, 640, 668, 19, 28, 46);
             strokeRect(renderer, 1200, 252, 640, 668, 2, 45, 58, 82);
-            drawText(renderer, "GAME DETAILS", 1240, 290, 3, 56, 189, 248);
 
             if (total > 0) {
                 int gi = isFavView ? g_favIndices[cursor] : cursor;
                 GameEntry* g = &g_games[gi];
+                updatePreviewIcon(renderer, g);
 
-                fillRect(renderer, 1240, 340, 560, 2, 45, 58, 82);
-                drawText(renderer, "TITLE", 1240, 370, 2, 148, 163, 184);
-                drawTextMax(renderer, g->title, 1240, 404, 3, 26, 248, 250, 252);
+                // Icon frame (260x260 centered at top of details panel)
+                int ix = 1390;
+                int iy = 282;
+                int iw = 260;
+                int ih = 260;
+                fillRect(renderer, ix, iy, iw, ih, 12, 18, 32);
+                if (g_previewTex) {
+                    SDL_Rect dst = { ix, iy, iw, ih };
+                    SDL_RenderCopy(renderer, g_previewTex, nullptr, &dst);
+                } else {
+                    drawText(renderer, "NO ICON", ix + 68, iy + 118, 3, 100, 116, 139);
+                }
+                strokeRect(renderer, ix, iy, iw, ih, 2, 56, 189, 248);
 
-                drawText(renderer, "TITLE ID", 1240, 480, 2, 148, 163, 184);
-                drawText(renderer, g->titleId, 1240, 514, 4, 56, 189, 248);
+                drawText(renderer, "TITLE", 1240, 572, 2, 148, 163, 184);
+                drawTextMax(renderer, g->title, 1240, 602, 3, 28, 248, 250, 252);
 
-                drawText(renderer, "VERSION", 1240, 590, 2, 148, 163, 184);
-                drawText(renderer, g->version, 1240, 624, 3, 52, 211, 153);
+                drawText(renderer, "TITLE ID", 1240, 665, 2, 148, 163, 184);
+                drawText(renderer, g->titleId, 1240, 695, 3, 56, 189, 248);
 
-                drawText(renderer, "SOURCE", 1240, 695, 2, 148, 163, 184);
-                drawTextMax(renderer, g->sourcePath, 1240, 728, 2, 34, 226, 232, 240);
+                drawText(renderer, "UPDATE VER", 1560, 665, 2, 148, 163, 184);
+                drawText(renderer, g->version, 1560, 695, 3, 52, 211, 153);
 
-                drawText(renderer, "FAVORITE", 1240, 795, 2, 148, 163, 184);
-                drawText(renderer, g->favorite ? "YES (STARRED)" : "NO", 1240, 828, 3, g->favorite ? 251 : 148, g->favorite ? 191 : 163, g->favorite ? 36 : 184);
+                drawText(renderer, "SOURCE", 1240, 760, 2, 148, 163, 184);
+                drawTextMax(renderer, g->sourcePath, 1240, 790, 2, 38, 226, 232, 240);
+
+                drawText(renderer, "FAVORITE", 1240, 840, 2, 148, 163, 184);
+                drawText(renderer, g->favorite ? "YES (STARRED)" : "NO", 1240, 870, 2, g->favorite ? 251 : 148, g->favorite ? 191 : 163, g->favorite ? 36 : 184);
             } else {
                 drawText(renderer, "NO SELECTION", 1240, 380, 3, 100, 116, 139);
             }
@@ -670,12 +819,12 @@ int main(int argc, char* argv[]) {
             drawText(renderer, buf, 120, 360, 3, (g_unjailStatus == 0) ? 52 : 248, (g_unjailStatus == 0) ? 211 : 113, (g_unjailStatus == 0) ? 153 : 113);
             snprintf(buf, sizeof(buf), "GAMES FOUND: %d", g_gameCount);
             drawText(renderer, buf, 120, 420, 3, 52, 211, 153);
+            snprintf(buf, sizeof(buf), "PARAM.SFO READ OK: %d", g_sfoOkCount);
+            drawText(renderer, buf, 120, 480, 3, 56, 189, 248);
             snprintf(buf, sizeof(buf), "DIRECTORIES SCANNED: %d", g_scannedDirs);
-            drawText(renderer, buf, 120, 480, 3, 226, 232, 240);
+            drawText(renderer, buf, 120, 540, 3, 226, 232, 240);
             snprintf(buf, sizeof(buf), "PRIMARY PATH: %s", g_lastScanSource);
-            drawTextMax(renderer, buf, 120, 540, 2, 42, 226, 232, 240);
-            snprintf(buf, sizeof(buf), "FAVORITES FILE: %s", FAV_FILE);
-            drawText(renderer, buf, 120, 595, 2, 148, 163, 184);
+            drawTextMax(renderer, buf, 120, 600, 2, 42, 226, 232, 240);
 
             fillRect(renderer, 980, 252, 860, 640, 19, 28, 46);
             strokeRect(renderer, 980, 252, 860, 640, 2, 45, 58, 82);
@@ -704,6 +853,7 @@ int main(int argc, char* argv[]) {
         SDL_Delay(16);
     }
 
+    if (g_previewTex) SDL_DestroyTexture(g_previewTex);
     if (padHandle >= 0) scePadClose(padHandle);
     sceUserServiceTerminate();
     SDL_DestroyRenderer(renderer);
