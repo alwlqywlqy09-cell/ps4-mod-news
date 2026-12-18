@@ -58,6 +58,9 @@ extern "C" {
 #undef pid_t
 }
 
+// Forward declaration: used by the filesystem API before its implementation.
+static void copyDirRecursive(const char* srcDir, const char* dstDir, int* outFiles, uint64_t* outBytes, int depth);
+
 static const char* APP_VERSION_STR = "v01.04";
 static const int SCREEN_W = 1920;
 static const int SCREEN_H = 1080;
@@ -3730,7 +3733,7 @@ static void handleWebClient(int cfd) {
     "async function fsGo(p){FS_CUR=p;FS_SEL.clear();fsUpdateBars();await fsRefresh();}"
     "function fsRenderCrumbs(){const el=document.getElementById('fsCrumbs');if(!el)return;const parts=FS_CUR.split('/').filter(Boolean);let acc='';el.innerHTML=parts.map((p,i)=>{acc+='/'+p;const target=encodeURIComponent(acc);return (i?'<span class=crumbSep>/</span>':'')+`<span class=crumb onclick=\"fsGo(decodeURIComponent('${target}'))\">${p}</span>`;}).join('');}"
     "async function fsRefresh(){fsRenderCrumbs();document.getElementById('fsList').textContent='Loading...';"
-    "document.querySelectorAll('.chips .chip').forEach(c=>c.classList.toggle('on',c.getAttribute('onclick').includes("'"+FS_CUR+"'")));"
+    "document.querySelectorAll('.chips .chip').forEach(c=>c.classList.toggle('on',c.getAttribute('onclick').includes(FS_CUR)));"
     "try{const d=await (await fetch('/api/fs/list?path='+encodeURIComponent(FS_CUR))).json();"
     "if(!d.ok){document.getElementById('fsList').textContent=d.error||'Error';FS_ITEMS=[];return;}"
     "FS_CUR=d.path;FS_ITEMS=d.items||[];fsRender();}catch(e){document.getElementById('fsList').textContent='Network error';}}"
