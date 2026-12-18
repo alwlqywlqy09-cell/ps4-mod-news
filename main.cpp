@@ -2602,6 +2602,90 @@ static bool nexoraSafeFilename(const char* name) {
     return true;
 }
 
+static bool nexoraSafeAbsPath(const char* p) {
+    if (!p || p[0] != '/') return false;
+    if (strstr(p, "..") != nullptr || strchr(p, '\\') != nullptr) return false;
+    if (strcmp(p, "/data") == 0 || strncmp(p, "/data/", 6) == 0) return true;
+    if (strcmp(p, "/mnt/usb0") == 0 || strncmp(p, "/mnt/usb0/", 10) == 0) return true;
+    return false;
+}
+
+static void nexoraNormalizePath(const char* in, char* out, size_t outSz) {
+    snprintf(out, outSz, "%s", in ? in : "");
+    size_t len = strlen(out);
+    while (len > 1 && out[len - 1] == '/') { out[--len] = '\0'; }
+}
+
+static bool nexoraIsProtectedRoot(const char* p) {
+    return (strcmp(p, "/data") == 0 || strcmp(p, "/mnt/usb0") == 0 || strcmp(p, "/data/NEXORA") == 0);
+}
+
+static void nexoraAppendJsonStr(char* dst, size_t dstSz, size_t* pos, const char* s) {
+    if (!dst || !pos || *pos >= dstSz - 2) return;
+    dst[(*pos)++] = '"';
+    for (size_t i = 0; s && s[i] && *pos < dstSz - 8; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { dst[(*pos)++] = '\\'; dst[(*pos)++] = (char)c; }
+        else if (c == '\n') { dst[(*pos)++] = '\\'; dst[(*pos)++] = 'n'; }
+        else if (c == '\r') { dst[(*pos)++] = '\\'; dst[(*pos)++] = 'r'; }
+        else if (c == '\t') { dst[(*pos)++] = '\\'; dst[(*pos)++] = 't'; }
+        else if (c >= 32) { dst[(*pos)++] = (char)c; }
+    }
+    if (*pos < dstSz - 1) dst[(*pos)++] = '"';
+    dst[*pos] = '\0';
+}
+
+static const char* nexoraMimeForFile(const char* name) {
+    const char* dot = strrchr(name, '.');
+    if (!dot) return "application/octet-stream";
+    if (icaseCmp(dot, ".png") == 0) return "image/png";
+    if (icaseCmp(dot, ".jpg") == 0 || icaseCmp(dot, ".jpeg") == 0) return "image/jpeg";
+    if (icaseCmp(dot, ".bmp") == 0) return "image/bmp";
+    if (icaseCmp(dot, ".txt") == 0 || icaseCmp(dot, ".log") == 0 || icaseCmp(dot, ".cfg") == 0) return "text/plain; charset=utf-8";
+    if (icaseCmp(dot, ".json") == 0) return "application/json";
+    if (icaseCmp(dot, ".html") == 0) return "text/html; charset=utf-8";
+    return "application/octet-stream";
+}
+
+static void sendHttpFileStream(int cfd, const char* filePath, bool inlineMode) {
+    int fd = open(filePath, O_RDONLY);
+    if (fd < 0) {
+        const char* err = "{\"ok\":false,\"error\":\"cannot open file\"}";
+        sendHttpResponse(cfd, "404 Not Found", "application/json", err, strlen(err));
+        return;
+    }
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz < 0) sz = 0;
+    lseek(fd, 0, SEEK_SET);
+    const char* base = strrchr(filePath, '/');
+    const char* fname = (base && base[1]) ? (base + 1) : "file.bin";
+    const char* mime = nexoraMimeForFile(fname);
+    char hdr[768];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %lld\r\n"
+        "Content-Disposition: %s; filename=\"%s\"\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n",
+        mime, (long long)sz, inlineMode ? "inline" : "attachment", fname);
+    if (hlen > 0) sendAll(cfd, hdr, (size_t)hlen);
+    NexoraBufGuard bg(128 * 1024);
+    if (bg.ptr) {
+        ssize_t r;
+        while (!g_webStopReq.load() && (r = read(fd, bg.ptr, 128 * 1024)) > 0) {
+            size_t sent = 0;
+            while (sent < (size_t)r) {
+                ssize_t w = send(cfd, bg.ptr + sent, (size_t)r - sent, 0);
+                if (w <= 0) { close(fd); return; }
+                sent += (size_t)w;
+            }
+        }
+    }
+    close(fd);
+}
+
 static bool fetchOtaLatestTag(char* outTag, size_t tagSz) {
     if (!outTag || tagSz < 4) return false;
     outTag[0] = '\0';
@@ -2703,7 +2787,7 @@ static void appendPkgJsonDir(const char* dirPath, char* out, size_t outSz, size_
     closedir(d);
 }
 
-static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const char* bodyStart, const char* filenameRaw) {
+static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const char* bodyStart, const char* filenameRaw, const char* targetDirRaw = nullptr) {
     char fname[256];
     snprintf(fname, sizeof(fname), "%s", filenameRaw);
     sanitizeUploadName(fname);
@@ -2725,9 +2809,15 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
     }
 
     bool isPkg = isPkgFileName(fname);
-    mkdirRecursive(isPkg ? NEXORA_PKGS_DIR : WEB_UPLOAD_DIR);
+    char targetDir[512];
+    if (targetDirRaw && targetDirRaw[0] && nexoraSafeAbsPath(targetDirRaw)) {
+        nexoraNormalizePath(targetDirRaw, targetDir, sizeof(targetDir));
+    } else {
+        snprintf(targetDir, sizeof(targetDir), "%s", isPkg ? NEXORA_PKGS_DIR : WEB_UPLOAD_DIR);
+    }
+    mkdirRecursive(targetDir);
     char destPath[512], partPath[528];
-    snprintf(destPath, sizeof(destPath), "%s/%s", isPkg ? NEXORA_PKGS_DIR : WEB_UPLOAD_DIR, fname);
+    snprintf(destPath, sizeof(destPath), "%s/%s", targetDir, fname);
     snprintf(partPath, sizeof(partPath), "%s.part", destPath);
 
     int outFd = open(partPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -2954,10 +3044,11 @@ static void handleWebClient(int cfd) {
     if (strcmp(method, "OPTIONS") == 0) {
         sendHttpResponse(cfd, "204 No Content", "text/plain", "", 0);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/upload") == 0) {
-        char fname[256] = "upload.bin";
+        char fname[256] = "upload.bin", tdir[512] = "";
         getQueryParam(query, "name", fname, sizeof(fname));
+        getQueryParam(query, "dir", tdir, sizeof(tdir));
         const char* bodyStart = hdrEnd ? (hdrEnd + 4) : nullptr;
-        handleWebUpload(cfd, req, n, bodyStart, fname);
+        handleWebUpload(cfd, req, n, bodyStart, fname, tdir[0] ? tdir : nullptr);
     } else if (strcmp(path, "/api/dpi") == 0) {
         // Exact DirectPackageInstaller method: forward direct URL to PS4 Remote PKG Installer (127.0.0.1:12800)
         char url[512] = "";
@@ -3194,6 +3285,244 @@ static void handleWebClient(int cfd) {
                 sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
             }
         }
+    } else if (strcmp(path, "/api/fs/list") == 0) {
+        char reqPath[512] = "/data/NEXORA/pkgs", normPath[512];
+        getQueryParam(query, "path", reqPath, sizeof(reqPath));
+        nexoraNormalizePath(reqPath, normPath, sizeof(normPath));
+        if (!nexoraSafeAbsPath(normPath)) {
+            const char* err = "{\"ok\":false,\"error\":\"path not allowed (use /data or /mnt/usb0)\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            struct FsEnt { char name[160]; bool isDir; uint64_t bytes; };
+            const int MAX_FS = 256;
+            NexoraBufGuard eg(sizeof(FsEnt) * MAX_FS);
+            NexoraBufGuard jg(49152);
+            if (eg.ptr && jg.ptr) {
+                FsEnt* list = (FsEnt*)eg.ptr;
+                int count = 0;
+                DIR* d = opendir(normPath);
+                if (!d) {
+                    const char* err = "{\"ok\":false,\"error\":\"cannot open directory\"}";
+                    sendHttpResponse(cfd, "404 Not Found", "application/json", err, strlen(err));
+                } else {
+                    struct dirent* ent;
+                    while ((ent = readdir(d)) != nullptr && count < MAX_FS) {
+                        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+                        char full[640];
+                        snprintf(full, sizeof(full), "%s/%s", normPath, ent->d_name);
+                        bool isD = (ent->d_type == DT_DIR) ? true : ((ent->d_type == DT_REG) ? false : dirExists(full));
+                        uint64_t fsz = isD ? 0 : getFileSizeLseek(full);
+                        snprintf(list[count].name, sizeof(list[count].name), "%s", ent->d_name);
+                        list[count].isDir = isD;
+                        list[count].bytes = fsz;
+                        count++;
+                    }
+                    closedir(d);
+                    // Sort: folders first, then case-insensitive name
+                    for (int i = 0; i < count - 1; i++) {
+                        for (int j = i + 1; j < count; j++) {
+                            bool swap = false;
+                            if (list[i].isDir != list[j].isDir) swap = (!list[i].isDir && list[j].isDir);
+                            else if (icaseCmp(list[i].name, list[j].name) > 0) swap = true;
+                            if (swap) { FsEnt tmp = list[i]; list[i] = list[j]; list[j] = tmp; }
+                        }
+                    }
+                    char* json = (char*)jg.ptr;
+                    size_t pos = 0;
+                    pos += (size_t)snprintf(json + pos, 49152 - pos, "{\"ok\":true,\"path\":");
+                    nexoraAppendJsonStr(json, 49152, &pos, normPath);
+                    pos += (size_t)snprintf(json + pos, 49152 - pos, ",\"items\":[");
+                    for (int i = 0; i < count && pos < 49152 - 512; i++) {
+                        if (i > 0) json[pos++] = ',';
+                        pos += (size_t)snprintf(json + pos, 49152 - pos, "{\"name\":");
+                        nexoraAppendJsonStr(json, 49152, &pos, list[i].name);
+                        char full[640];
+                        snprintf(full, sizeof(full), "%s/%s", normPath, list[i].name);
+                        pos += (size_t)snprintf(json + pos, 49152 - pos, ",\"path\":");
+                        nexoraAppendJsonStr(json, 49152, &pos, full);
+                        pos += (size_t)snprintf(json + pos, 49152 - pos, ",\"isDir\":%s,\"bytes\":%llu}",
+                            list[i].isDir ? "true" : "false", (unsigned long long)list[i].bytes);
+                    }
+                    pos += (size_t)snprintf(json + pos, 49152 - pos, "]}");
+                    sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+                }
+            }
+        }
+    } else if (strcmp(path, "/api/fs/download") == 0) {
+        char reqPath[512] = "", normPath[512], inl[8] = "";
+        getQueryParam(query, "path", reqPath, sizeof(reqPath));
+        getQueryParam(query, "inline", inl, sizeof(inl));
+        nexoraNormalizePath(reqPath, normPath, sizeof(normPath));
+        if (!nexoraSafeAbsPath(normPath) || dirExists(normPath)) {
+            const char* err = "{\"ok\":false,\"error\":\"invalid file path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            sendHttpFileStream(cfd, normPath, strcmp(inl, "1") == 0);
+        }
+    } else if (strcmp(path, "/api/fs/mkdir") == 0) {
+        char reqPath[512] = "", normPath[512];
+        getQueryParam(query, "path", reqPath, sizeof(reqPath));
+        nexoraNormalizePath(reqPath, normPath, sizeof(normPath));
+        if (!nexoraSafeAbsPath(normPath) || nexoraIsProtectedRoot(normPath)) {
+            const char* err = "{\"ok\":false,\"error\":\"invalid folder path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            bool ok = mkdirRecursive(normPath);
+            char json[120];
+            int jl = snprintf(json, sizeof(json), "{\"ok\":%s}", ok ? "true" : "false");
+            sendHttpResponse(cfd, ok ? "200 OK" : "500 Internal Server Error", "application/json", json, (size_t)jl);
+        }
+    } else if (strcmp(path, "/api/fs/rename") == 0) {
+        char fromRaw[512] = "", toRaw[512] = "", fromP[512], toP[512];
+        getQueryParam(query, "from", fromRaw, sizeof(fromRaw));
+        getQueryParam(query, "to", toRaw, sizeof(toRaw));
+        nexoraNormalizePath(fromRaw, fromP, sizeof(fromP));
+        nexoraNormalizePath(toRaw, toP, sizeof(toP));
+        if (!nexoraSafeAbsPath(fromP) || !nexoraSafeAbsPath(toP) || nexoraIsProtectedRoot(fromP)) {
+            const char* err = "{\"ok\":false,\"error\":\"invalid rename path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            bool ok = (rename(fromP, toP) == 0);
+            char json[120];
+            int jl = snprintf(json, sizeof(json), "{\"ok\":%s}", ok ? "true" : "false");
+            sendHttpResponse(cfd, ok ? "200 OK" : "500 Internal Server Error", "application/json", json, (size_t)jl);
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/fs/write") == 0) {
+        char reqPath[512] = "", normPath[512];
+        getQueryParam(query, "path", reqPath, sizeof(reqPath));
+        nexoraNormalizePath(reqPath, normPath, sizeof(normPath));
+        if (!nexoraSafeAbsPath(normPath) || nexoraIsProtectedRoot(normPath) || dirExists(normPath)) {
+            const char* err = "{\"ok\":false,\"error\":\"invalid file path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            int64_t contentLen = -1;
+            for (const char* p = req; *p; p++) {
+                if ((p == req || p[-1] == '\n') &&
+                    (strncmp(p, "Content-Length:", 15) == 0 || strncmp(p, "content-length:", 15) == 0)) {
+                    contentLen = strtoll(p + 15, nullptr, 10);
+                    break;
+                }
+            }
+            const int64_t MAX_TXT = 512 * 1024;
+            if (contentLen > MAX_TXT) {
+                const char* err = "{\"ok\":false,\"error\":\"text file too large (max 512 KB)\"}";
+                sendHttpResponse(cfd, "413 Payload Too Large", "application/json", err, strlen(err));
+            } else {
+                const char* bodyStart = hdrEnd ? (hdrEnd + 4) : nullptr;
+                int outFd = open(normPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (outFd < 0) {
+                    const char* err = "{\"ok\":false,\"error\":\"cannot write file\"}";
+                    sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
+                } else {
+                    int64_t written = 0;
+                    if (bodyStart) {
+                        ssize_t alr = n - (bodyStart - req);
+                        if (alr > 0) {
+                            if (alr > MAX_TXT) alr = MAX_TXT;
+                            ssize_t w = write(outFd, bodyStart, (size_t)alr);
+                            if (w > 0) written += w;
+                        }
+                    }
+                    NexoraBufGuard tg(32768);
+                    while (tg.ptr && written < MAX_TXT && (contentLen < 0 || written < contentLen)) {
+                        size_t want = 32768;
+                        if (contentLen >= 0 && (contentLen - written) < (int64_t)want) want = (size_t)(contentLen - written);
+                        ssize_t r = recv(cfd, tg.ptr, want, 0);
+                        if (r <= 0) break;
+                        size_t off = 0;
+                        while (off < (size_t)r) {
+                            ssize_t w = write(outFd, tg.ptr + off, (size_t)r - off);
+                            if (w <= 0) { written = -1; break; }
+                            off += (size_t)w;
+                        }
+                        if (written < 0) break;
+                        written += r;
+                    }
+                    fsync(outFd);
+                    close(outFd);
+                    bool ok = (written >= 0);
+                    char json[160];
+                    int jl = snprintf(json, sizeof(json), "{\"ok\":%s,\"bytes\":%lld}", ok ? "true" : "false", (long long)(ok ? written : 0));
+                    sendHttpResponse(cfd, ok ? "200 OK" : "500 Internal Server Error", "application/json", json, (size_t)jl);
+                }
+            }
+        }
+    } else if (strcmp(path, "/api/fs/delete") == 0) {
+        char reqPath[512] = "", normPath[512];
+        getQueryParam(query, "path", reqPath, sizeof(reqPath));
+        nexoraNormalizePath(reqPath, normPath, sizeof(normPath));
+        if (!nexoraSafeAbsPath(normPath) || nexoraIsProtectedRoot(normPath)) {
+            const char* err = "{\"ok\":false,\"error\":\"protected or invalid path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            bool ok = false;
+            if (dirExists(normPath)) { deleteDirRecursive(normPath, 0); ok = !dirExists(normPath); }
+            else { ok = (unlink(normPath) == 0); }
+            char json[120];
+            int jl = snprintf(json, sizeof(json), "{\"ok\":%s}", ok ? "true" : "false");
+            sendHttpResponse(cfd, ok ? "200 OK" : "500 Internal Server Error", "application/json", json, (size_t)jl);
+        }
+    } else if (strcmp(path, "/api/fs/copy") == 0) {
+        char fromRaw[512] = "", toRaw[512] = "", fromP[512], toP[512];
+        getQueryParam(query, "from", fromRaw, sizeof(fromRaw));
+        getQueryParam(query, "to", toRaw, sizeof(toRaw));
+        nexoraNormalizePath(fromRaw, fromP, sizeof(fromP));
+        nexoraNormalizePath(toRaw, toP, sizeof(toP));
+        if (!nexoraSafeAbsPath(fromP) || !nexoraSafeAbsPath(toP) || strcmp(fromP, toP) == 0) {
+            const char* err = "{\"ok\":false,\"error\":\"invalid copy path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else if (dirExists(fromP)) {
+            int fcnt = 0; uint64_t bcnt = 0;
+            copyDirRecursive(fromP, toP, &fcnt, &bcnt, 0);
+            char json[180];
+            int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"files\":%d,\"bytes\":%llu}", fcnt, (unsigned long long)bcnt);
+            sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+        } else {
+            uint64_t bcnt = 0;
+            bool ok = copyFileBinary(fromP, toP, &bcnt);
+            char json[180];
+            int jl = snprintf(json, sizeof(json), "{\"ok\":%s,\"bytes\":%llu}", ok ? "true" : "false", (unsigned long long)bcnt);
+            sendHttpResponse(cfd, ok ? "200 OK" : "500 Internal Server Error", "application/json", json, (size_t)jl);
+        }
+    } else if (strcmp(path, "/api/fs/info") == 0) {
+        char reqPath[512] = "", normPath[512];
+        getQueryParam(query, "path", reqPath, sizeof(reqPath));
+        nexoraNormalizePath(reqPath, normPath, sizeof(normPath));
+        if (!nexoraSafeAbsPath(normPath)) {
+            const char* err = "{\"ok\":false,\"error\":\"invalid path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            bool isD = dirExists(normPath);
+            int files = isD ? 0 : 1;
+            uint64_t bytes = 0;
+            if (isD) measureDirRecursive(normPath, &files, &bytes, 0);
+            else bytes = getFileSizeLseek(normPath);
+            char json[768]; size_t pos = 0;
+            pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "{\"ok\":true,\"path\":");
+            nexoraAppendJsonStr(json, sizeof(json), &pos, normPath);
+            pos += (size_t)snprintf(json + pos, sizeof(json) - pos, ",\"isDir\":%s,\"files\":%d,\"bytes\":%llu}",
+                isD ? "true" : "false", files, (unsigned long long)bytes);
+            sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+        }
+    } else if (strcmp(path, "/api/stream/info") == 0) {
+        char json[1024]; size_t pos = 0;
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos,
+            "{\"ok\":true,\"ip\":\"%s\",\"fw\":\"%s\",\"user_id\":\"0x%08X\",\"rp_ports\":\"9295-9297\",\"platforms\":[\"YouTube\",\"Twitch\",\"TikTok\",\"Kick\",\"Facebook\"],\"users\":[",
+            g_ps4IpStr, g_fwVersion, (unsigned int)g_userId);
+        bool first = true;
+        DIR* hd = opendir("/user/home");
+        if (hd) {
+            struct dirent* ent;
+            while ((ent = readdir(hd)) != nullptr && pos < sizeof(json) - 64) {
+                if (ent->d_name[0] == '.') continue;
+                if (!first) json[pos++] = ',';
+                nexoraAppendJsonStr(json, sizeof(json), &pos, ent->d_name);
+                first = false;
+            }
+            closedir(hd);
+        }
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]}");
+        sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
     } else if (strcmp(path, "/api/files/list") == 0) {
         char dkey[32] = "pkgs";
         getQueryParam(query, "dir", dkey, sizeof(dkey));
@@ -3258,7 +3587,7 @@ static void handleWebClient(int cfd) {
             ".barText{font-size:12px;color:var(--mut);margin-top:6px;display:flex;justify-content:space-between}"
             ".btns{display:flex;flex-wrap:wrap;gap:6px}"
             "button{flex:1;min-width:60px;background:#16294a;color:#fff;border:1px solid var(--acc);border-radius:9px;padding:10px;font-weight:700;font-size:13px}"
-            "button.g{background:#0f2e2c;border-color:var(--ok);color:var(--ok)}button.active{background:var(--acc);color:#06101f}"
+            "button.g{background:#0f2e2c;border-color:var(--ok);color:var(--ok)}button.r{background:#3a1622;border-color:var(--err);color:var(--err)}button.sm{flex:0;padding:6px 9px;font-size:11px;min-width:auto}button.active{background:var(--acc);color:#06101f}.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.chip{padding:5px 10px;border-radius:99px;background:#132645;border:1px solid var(--brd);color:var(--txt);font-size:11px;font-weight:700;cursor:pointer}.chip.on{border-color:var(--acc);color:var(--acc);background:#0f2b4e}.fsBar{display:flex;gap:6px;align-items:center;margin-bottom:8px}.fsPath{flex:1;font-size:12px;background:#091224;border:1px solid #1b2f52;border-radius:8px;padding:7px 9px;color:var(--acc);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fsRow{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #1a2d4e;padding:9px 0;gap:8px;font-size:13px}.fsName{display:flex;align-items:center;gap:8px;min-width:0;flex:1;cursor:pointer}.fsName b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fsActs{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}#imgModal{position:fixed;inset:0;background:rgba(0,0,0,.88);display:none;align-items:center;justify-content:center;flex-direction:column;z-index:99;padding:16px}#imgModal img{max-width:100%;max-height:78vh;border-radius:10px;border:1px solid var(--brd)}.fsFull{position:fixed!important;inset:0;z-index:80;margin:0!important;border-radius:0!important;overflow-y:auto;padding:14px!important}.clipBar{display:none;align-items:center;justify-content:space-between;gap:6px;background:#132a4c;border:1px solid var(--acc);border-radius:9px;padding:7px 10px;margin-bottom:8px;font-size:12px}.fsChk{width:17px;height:17px;accent-color:var(--acc);flex:0 0 auto}.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:3px;flex:1;min-width:0}.crumb{font-size:11px;padding:3px 7px;border-radius:6px;background:#0d1c36;border:1px solid #203963;color:var(--acc);cursor:pointer}.crumb:hover{background:#16315e}.crumbSep{color:var(--mut);font-size:11px}.fsSummary{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--mut);padding:5px 2px 7px;border-bottom:1px solid #1a2d4e;margin-bottom:2px}.fsDrop{outline:2px dashed var(--acc);outline-offset:-4px;background:#0e2242!important}#txtModal{position:fixed;inset:0;background:rgba(4,9,18,.94);display:none;align-items:center;justify-content:center;flex-direction:column;z-index:99;padding:14px}#txtArea{width:100%;max-width:760px;height:68vh;background:#091224;color:#eaf2ff;border:1px solid var(--brd);border-radius:10px;padding:10px;font-family:monospace;font-size:13px;resize:none;line-height:1.45}"
             "input[type=url],input[type=file]{width:100%;padding:10px;border-radius:9px;border:1px solid var(--brd);background:#091224;color:#fff;margin-bottom:8px;font-size:13px}"
             ".item{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #1a2d4e;padding:9px 0;gap:8px;font-size:13px}"
             ".item .meta{font-size:11px;color:var(--mut)}.badge{font-size:10px;padding:2px 6px;border-radius:6px;background:#172d50;color:var(--acc)}"
@@ -3295,7 +3624,37 @@ static void handleWebClient(int cfd) {
             "<button data-t=75 onclick=setFan(75)>75&deg;C</button>"
             "<button data-t=79 class=g onclick=setFan(79)>79&deg;C</button></div></div>"
 
-            "<div class=card><h2>System Tools &amp; Queue (v01.04)</h2><div class=row><button onclick=addQ()>+ QUEUE URL</button><button class=g onclick=runQ()>RUN QUEUE (<span id=qc>0</span>)</button><button onclick=clearQ()>CLEAR Q</button></div><div class=row style=margin-top:8px><button onclick=cleanTemp()>CLEAN .PART</button><button onclick=checkOta()>CHECK UPDATE</button><button onclick=loadFiles()>FILES (PKGS)</button></div><div id=filesBox class=meta style=margin-top:8px></div></div>"
+            "<div class=card><h2>System Tools &amp; Queue (v01.04)</h2><div class=btns><button onclick=addQ()>+ QUEUE URL</button><button class=g onclick=runQ()>RUN QUEUE (<span id=qc>0</span>)</button><button onclick=clearQ()>CLEAR Q</button></div><div class=btns style=margin-top:8px><button onclick=cleanTemp()>CLEAN .PART</button><button onclick=checkOta()>CHECK UPDATE</button></div></div>"
+
+            "<div class=card id=fsCard><div style=display:flex;justify-content:space-between;align-items:center;margin-bottom:8px><h2 id=fsTitle style=margin:0>Full File Manager (/data &amp; USB0)</h2><div style=display:flex;gap:5px><button class=sm onclick=fsToggleSort() id=fsSortBtn>SORT: NAME</button><button class=sm onclick=fsToggleFull() id=fsFullBtn>&#9974;</button></div></div>"
+            "<div class=chips>"
+            "<span class=chip onclick=fsGo('/data/NEXORA/pkgs')>PKGS</span>"
+            "<span class=chip onclick=fsGo('/data/NEXORA/uploads')>UPLOADS</span>"
+            "<span class=chip onclick=fsGo('/data/NEXORA/saves')>SAVES</span>"
+            "<span class=chip onclick=fsGo('/data/NEXORA/icons')>ICONS</span>"
+            "<span class=chip onclick=fsGo('/data/NEXORA/pics')>PICS</span>"
+            "<span class=chip onclick=fsGo('/data/NEXORA')>NEXORA</span>"
+            "<span class=chip onclick=fsGo('/data')>/data</span>"
+            "<span class=chip onclick=fsGo('/mnt/usb0')>USB0</span></div>"
+            "<div class=clipBar id=fsClipBar><span id=fsClipTxt></span><div style=display:flex;gap:4px><button class='sm g' onclick=fsPaste()>PASTE HERE</button><button class='sm r' onclick=fsClearClip()>&#10005;</button></div></div>"
+            "<div class=clipBar id=fsSelBar><span id=fsSelTxt></span><div style=display:flex;gap:4px><button class=sm onclick=fsBulkClip('copy')>COPY</button><button class=sm onclick=fsBulkClip('move')>MOVE</button><button class='sm r' onclick=fsBulkDel()>DEL</button><button class=sm onclick=fsClearSel()>&#10005;</button></div></div>"
+            "<div class=fsBar><button class=sm onclick=fsUp()>&#8593;</button><div class=crumbs id=fsCrumbs></div><button class=sm onclick=fsRefresh()>&#8635;</button><button class='sm g' onclick=fsMkdir()>+ DIR</button></div>"
+            "<div class=fsBar><input type=url id=fsSearch style=margin:0;flex:1 placeholder=\"Search in folder...\" oninput=fsRender()>"
+            "<label class='chip on' style=white-space:nowrap;padding:8px 10px>&#8679; UPLOAD<input type=file id=fsUpFile style=display:none onchange=fsUploadHere(this)></label></div>"
+            "<div class=fsSummary><span id=fsCount>0 items</span><span id=fsSumSize>0 B</span></div>"
+            "<div id=fsList class=meta>Loading...</div></div>"
+
+            "<div class=card><h2>Live Stream to All Platforms (Mobile)</h2>"
+            "<div class=grid style=margin-bottom:8px>"
+            "<div class=stat><div class=k>PS4 Host IP</div><div class=v id=st_ip>--</div></div>"
+            "<div class=stat><div class=k>Remote Play Ports</div><div class=v>9295-9297</div></div></div>"
+            "<div class=btns style=margin-bottom:8px><button class=g onclick=copyStreamIp()>COPY PS4 IP</button><button onclick=loadStreamInfo()>REFRESH INFO</button></div>"
+            "<div class=meta id=st_guide style=line-height:1.55>"
+            "PS4 suspends .pkg apps during gameplay, so live streaming uses:<br>"
+            "<b>1) Chiaki-ng / PXPlay (Android, Free):</b> Enable Remote Play on PS4, connect to the IP above (60 FPS video+audio), then go live on <b>YouTube, Twitch, TikTok, Kick, Facebook</b> from your phone (Prism Live / Streamlabs / TikTok Live).<br>"
+            "<b>2) USB-C HDMI Capture Card:</b> Best zero-lag 1080p60 pro streaming to all platforms.</div></div>"
+            "<div id=imgModal onclick=this.style.display='none'><img id=imgPrev><div id=imgCap style=color:#fff;margin-top:8px;font-size:12px></div></div>"
+            "<div id=txtModal><div style='width:100%;max-width:760px;display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px'><b id=txtTitle style='color:var(--acc);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'></b><div style=display:flex;gap:6px><button class='sm g' onclick=fsSaveText()>SAVE</button><button class='sm r' onclick=\"document.getElementById('txtModal').style.display='none'\">&#10005;</button></div></div><textarea id=txtArea spellcheck=false></textarea></div>"
             "<div class=card><h2>PKG Installer (/data &amp; /mnt/usb0)</h2>"
             "<button style=width:100%;margin-bottom:6px onclick=loadPkgs()>REFRESH PKG LIST</button>"
             "<div id=pkgs class=meta>Loading...</div></div>"
@@ -3306,7 +3665,7 @@ static void handleWebClient(int cfd) {
 
             "<script>"
             "let LANG=(navigator.language||'en').toLowerCase().startsWith('ar')?'ar':'en';"
-            "const TR={ar:{h:['مراقبة الجهاز الحية','تحميل رابط PKG مباشر','رفع ملف إلى PS4 (سرعة عالية)','التحكم بالمروحة (/dev/icc_fan)','أدوات النظام وقائمة الانتظار (v01.04)','مثبّت PKG (/data/NEXORA/pkgs)','نسخ التخزينات الاحتياطية'],dl:'تحميل وتثبيت على PS4',up:'رفع إلى PS4',rf:'تحديث القائمة',rs:'تحديث التخزينات'},en:{h:['Live Console Monitor','Direct PKG URL Download','Upload File to PS4 (Fast 1MB Buf)','Fan Control (/dev/icc_fan)','System Tools & Queue (v01.04)','PKG Installer (/data & /mnt/usb0)','Save Backups'],dl:'DOWNLOAD & INSTALL TO PS4',up:'UPLOAD (200GB OK · /data/NEXORA/)',rf:'REFRESH PKG LIST',rs:'REFRESH SAVES'}};"
+            "const TR={ar:{h:['مراقبة الجهاز الحية','تحميل رابط PKG مباشر','رفع ملف إلى PS4 (سرعة عالية)','التحكم بالمروحة (/dev/icc_fan)','أدوات النظام وقائمة الانتظار (v01.04)','مدير الملفات الكامل (/data و USB0)','بث شاشة PS4 لجميع المنصات (من الجوال)','مثبّت PKG (/data/NEXORA/pkgs)','نسخ التخزينات الاحتياطية'],dl:'تحميل وتثبيت على PS4',up:'رفع إلى PS4',rf:'تحديث القائمة',rs:'تحديث التخزينات'},en:{h:['Live Console Monitor','Direct PKG URL Download','Upload File to PS4 (Fast 1MB Buf)','Fan Control (/dev/icc_fan)','System Tools & Queue (v01.04)','Full File Manager (/data & USB0)','Live Stream to All Platforms (Mobile)','PKG Installer (/data & /mnt/usb0)','Save Backups'],dl:'DOWNLOAD & INSTALL TO PS4',up:'UPLOAD (200GB OK · /data/NEXORA/)',rf:'REFRESH PKG LIST',rs:'REFRESH SAVES'}};"
             "function applyLang(){const ar=LANG==='ar';document.documentElement.dir=ar?'rtl':'ltr';document.documentElement.lang=LANG;const t=TR[LANG];const hs=document.querySelectorAll('h2');hs.forEach((e,i)=>{if(t.h[i])e.textContent=t.h[i]});const bdl=document.querySelector('button[onclick=\"dl()\"]');if(bdl)bdl.textContent=t.dl;const bup=document.querySelector('button[onclick=\"up()\"]');if(bup)bup.textContent=t.up;const brf=document.querySelector('button[onclick=\"loadPkgs()\"]');if(brf)brf.textContent=t.rf;const brs=document.querySelector('button[onclick=\"loadSaves()\"]');if(brs)brs.textContent=t.rs;document.getElementById('langBtn').textContent=ar?'EN':'عربي';}"
             "function toggleLang(){LANG=LANG==='ar'?'en':'ar';applyLang();}"
             "applyLang();"
@@ -3349,7 +3708,76 @@ static void handleWebClient(int cfd) {
             "async function sha(p){toast('Calculating SHA-256...');const d=await (await fetch('/api/pkg/sha256?path='+p)).json();toast(d.ok?'SHA-256: '+d.sha256:'SHA error',!d.ok);}async function cleanTemp(){const d=await (await fetch('/api/system/cleanup')).json();toast('Cleaned '+d.removed+' .part files ('+d.freed_mb+' MB freed)');stat();}async function checkOta(){toast('Checking GitHub releases...');const d=await (await fetch('/api/update/check')).json();toast(d.ok?('Current: '+d.current+' | Latest: '+d.latest):'No release tag found or offline',!d.ok);}async function addQ(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste URL first',true);return;}const d=await (await fetch('/api/queue/add?url='+encodeURIComponent(u))).json();toast(d.ok?'Queued! Total: '+d.count:d.error,!d.ok);stat();}async function clearQ(){await fetch('/api/queue/clear');toast('Queue cleared');stat();}async function runQ(){const d=await (await fetch('/api/queue/run')).json();toast(d.started?('Queue started in background ('+d.count+' items)'):(d.error||'Queue error'),!d.ok);stat();}async function loadFiles(){const l=await (await fetch('/api/files/list?dir=pkgs')).json();document.getElementById('filesBox').innerHTML=l.length?l.map(f=>`<div class=item><span>${f.name} (${f.mb} MB)</span><button style=flex:0;padding:4px 8px;background:#3a1622;color:#ff5c77 onclick=\"delF('pkgs','${encodeURIComponent(f.name)}')\">DEL</button></div>`).join(''):'Empty';}async function delF(dir,n){if(!confirm('Delete '+decodeURIComponent(n)+'?'))return;const d=await (await fetch('/api/files/delete?dir='+dir+'&name='+n)).json();toast(d.ok?'Deleted':'Delete failed',!d.ok);loadFiles();loadPkgs();stat();}async function inst(p){toast('Starting install...');const d=await (await fetch('/api/install?path='+p)).json();toast(d.ok?'Install started! Check PS4 notifications':'Install failed: '+d.hex,!d.ok);}"
             "async function loadSaves(){try{const l=await (await fetch('/api/saves')).json();"
             "document.getElementById('saves').innerHTML=l.length?l.map(s=>`<div class=item><div><b>${s.id}</b><div class=meta>${s.files} files &middot; ${s.mb} MB</div></div><span class=badge>${s.loc}</span></div>`).join(''):'No backups yet';}catch(e){}}"
-            "stat();loadPkgs();loadSaves();setInterval(stat,1000);"
+            "let FS_CUR='/data/NEXORA/pkgs',FS_ITEMS=[],FS_SORT='name',FS_SEL=new Set(),FS_CLIP=null;"
+    "function fmtSz(b){if(!b)return '0 B';if(b>=1073741824)return (b/1073741824).toFixed(2)+' GB';if(b>=1048576)return (b/1048576).toFixed(1)+' MB';return Math.ceil(b/1024)+' KB';}"
+    "function fsToggleFull(){const c=document.getElementById('fsCard');c.classList.toggle('fsFull');document.getElementById('fsFullBtn').textContent=c.classList.contains('fsFull')?'✕':'⛶';}"
+    "function fsToggleSort(){FS_SORT=FS_SORT==='name'?'size':(FS_SORT==='size'?'type':'name');document.getElementById('fsSortBtn').textContent='SORT: '+FS_SORT.toUpperCase();fsRender();}"
+    "function fsUpdateBars(){const cb=document.getElementById('fsClipBar');if(FS_CLIP&&FS_CLIP.items.length){cb.style.display='flex';document.getElementById('fsClipTxt').textContent=FS_CLIP.mode.toUpperCase()+': '+FS_CLIP.items.length+' item(s)';}else cb.style.display='none';"
+    "const sb=document.getElementById('fsSelBar');if(FS_SEL.size){sb.style.display='flex';document.getElementById('fsSelTxt').textContent=FS_SEL.size+(LANG==='ar'?' محدد':' selected');}else sb.style.display='none';}"
+    "function fsToggleSel(p,chk){if(chk)FS_SEL.add(p);else FS_SEL.delete(p);fsUpdateBars();}"
+    "function fsClearSel(){FS_SEL.clear();fsUpdateBars();fsRender();}"
+    "function fsClearClip(){FS_CLIP=null;fsUpdateBars();}"
+    "function fsSetClip(mode,paths){FS_CLIP={mode,items:paths.slice()};FS_SEL.clear();fsUpdateBars();fsRender();toast(mode.toUpperCase()+': '+paths.length+' item(s). Open target folder & tap PASTE.');}"
+    "function fsBulkClip(mode){if(FS_SEL.size)fsSetClip(mode,Array.from(FS_SEL));}"
+    "async function fsPaste(){if(!FS_CLIP||!FS_CLIP.items.length)return;toast('Processing...');let ok=0,fail=0;"
+    "for(const src of FS_CLIP.items){const name=src.split('/').pop();const dst=FS_CUR+'/'+name;"
+    "const ep=FS_CLIP.mode==='move'?('/api/fs/rename?from='+encodeURIComponent(src)+'&to='+encodeURIComponent(dst)):('/api/fs/copy?from='+encodeURIComponent(src)+'&to='+encodeURIComponent(dst));"
+    "const d=await (await fetch(ep)).json();if(d.ok)ok++;else fail++;}"
+    "if(FS_CLIP.mode==='move')FS_CLIP=null;fsUpdateBars();toast('Done: '+ok+' ok, '+fail+' failed',fail>0);fsRefresh();loadPkgs();}"
+    "async function fsBulkDel(){if(!FS_SEL.size)return;if(!confirm((LANG==='ar'?'حذف العناصر المحددة (':'Delete selected (')+FS_SEL.size+')?'))return;let ok=0,fail=0;"
+    "for(const p of Array.from(FS_SEL)){const d=await (await fetch('/api/fs/delete?path='+encodeURIComponent(p))).json();if(d.ok)ok++;else fail++;}"
+    "FS_SEL.clear();fsUpdateBars();toast('Deleted: '+ok+', failed: '+fail,fail>0);fsRefresh();loadPkgs();stat();}"
+    "async function fsGo(p){FS_CUR=p;FS_SEL.clear();fsUpdateBars();await fsRefresh();}"
+    "function fsRenderCrumbs(){const el=document.getElementById('fsCrumbs');if(!el)return;const parts=FS_CUR.split('/').filter(Boolean);let acc='';el.innerHTML=parts.map((p,i)=>{acc+='/'+p;const target=encodeURIComponent(acc);return (i?'<span class=crumbSep>/</span>':'')+`<span class=crumb onclick=\"fsGo(decodeURIComponent('${target}'))\">${p}</span>`;}).join('');}"
+    "async function fsRefresh(){fsRenderCrumbs();document.getElementById('fsList').textContent='Loading...';"
+    "document.querySelectorAll('.chips .chip').forEach(c=>c.classList.toggle('on',c.getAttribute('onclick').includes("'"+FS_CUR+"'")));"
+    "try{const d=await (await fetch('/api/fs/list?path='+encodeURIComponent(FS_CUR))).json();"
+    "if(!d.ok){document.getElementById('fsList').textContent=d.error||'Error';FS_ITEMS=[];return;}"
+    "FS_CUR=d.path;FS_ITEMS=d.items||[];fsRender();}catch(e){document.getElementById('fsList').textContent='Network error';}}"
+    "function fsUp(){if(FS_CUR==='/data'||FS_CUR==='/mnt/usb0')return;const i=FS_CUR.lastIndexOf('/');if(i>0)fsGo(FS_CUR.slice(0,i));}"
+    "function fsRender(){const q=(document.getElementById('fsSearch').value||'').toLowerCase();"
+    "const arr=FS_ITEMS.filter(x=>!q||x.name.toLowerCase().includes(q)).slice();"
+    "arr.sort((a,b)=>{if(a.isDir!==b.isDir)return a.isDir?-1:1;if(FS_SORT==='size')return b.bytes-a.bytes;"
+    "if(FS_SORT==='type'){const ea=(a.name.split('.').pop()||'').toLowerCase(),eb=(b.name.split('.').pop()||'').toLowerCase();if(ea!==eb)return ea.localeCompare(eb);}"
+    "return a.name.toLowerCase().localeCompare(b.name.toLowerCase());});"
+    "const totalB=arr.reduce((s,x)=>s+(x.bytes||0),0);const fc=document.getElementById('fsCount');if(fc)fc.textContent=arr.length+(LANG==='ar'?' عنصر':' items');const fss=document.getElementById('fsSumSize');if(fss)fss.textContent=fmtSz(totalB);"
+    "if(!arr.length){document.getElementById('fsList').innerHTML='<div style=padding:10px;opacity:.7>'+(LANG==='ar'?'المجلد فارغ':'Empty folder')+'</div>';return;}"
+    "document.getElementById('fsList').innerHTML=arr.map(x=>{const ep=encodeURIComponent(x.path);const low=x.name.toLowerCase();"
+    "const isPkg=!x.isDir&&low.endsWith('.pkg');const isImg=!x.isDir&&/\.(png|jpe?g|bmp)$/.test(low);const isTxt=!x.isDir&&/\.(txt|log|cfg|json|ini|xml|md|csv)$/.test(low);"
+    "const icon=x.isDir?'&#128193;':(isPkg?'&#128230;':(isImg?'&#128444;':(isTxt?'&#128221;':'&#128196;')));"
+    "const openAct=x.isDir?`fsGo(decodeURIComponent('${ep}'))`:(isImg?`fsPreview('${ep}','${encodeURIComponent(x.name)}')`:(isTxt?`fsOpenText('${ep}','${encodeURIComponent(x.name)}')`:''));"
+    "const chk=FS_SEL.has(x.path)?'checked':'';"
+    "let acts='';"
+    "if(isPkg)acts+=`<button class='sm g' onclick=\"inst('${ep}')\">${LANG==='ar'?'تثبيت':'INST'}</button><button class=sm onclick=\"sha('${ep}')\">SHA</button>`;"
+    "if(isImg)acts+=`<button class='sm g' onclick=\"fsPreview('${ep}','${encodeURIComponent(x.name)}')\">${LANG==='ar'?'عرض':'VIEW'}</button>`;"
+    "if(isTxt)acts+=`<button class='sm g' onclick=\"fsOpenText('${ep}','${encodeURIComponent(x.name)}')\">${LANG==='ar'?'تحرير':'EDIT'}</button>`;"
+    "if(!x.isDir)acts+=`<a href='/api/fs/download?path=${ep}'><button class=sm>&#8595;</button></a>`;"
+    "acts+=`<button class=sm onclick=\"fsInfo('${ep}')\">i</button>`;"
+    "acts+=`<button class=sm onclick=\"fsSetClip('copy',[decodeURIComponent('${ep}')])\">&#10697;</button>`;"
+    "acts+=`<button class=sm onclick=\"fsRename('${ep}','${encodeURIComponent(x.name)}')\">&#9998;</button>`;"
+    "acts+=`<button class='sm r' onclick=\"fsDel('${ep}','${encodeURIComponent(x.name)}')\">&#128465;</button>`;"
+    "return `<div class=fsRow><input type=checkbox class=fsChk ${chk} onchange=\"fsToggleSel(decodeURIComponent('${ep}'),this.checked)\"><div class=fsName onclick=\"${openAct}\"><span>${icon}</span><div><b>${x.name}</b><div class=meta>${x.isDir?(LANG==='ar'?'مجلد':'Folder'):fmtSz(x.bytes)}</div></div></div><div class=fsActs>${acts}</div></div>`;}).join('');}"
+    "async function fsInfo(ep){const d=await (await fetch('/api/fs/info?path='+ep)).json();if(!d.ok){toast('Info error',true);return;}toast((d.isDir?('Folder · '+d.files+' files · '):'File · ')+fmtSz(d.bytes)+' · '+d.path);}"
+    "function fsPreview(ep,en){document.getElementById('imgPrev').src='/api/fs/download?inline=1&path='+ep;document.getElementById('imgCap').textContent=decodeURIComponent(en);document.getElementById('imgModal').style.display='flex';}"
+    "async function fsMkdir(){const n=prompt(LANG==='ar'?'اسم المجلد الجديد:':'New folder name:');if(!n)return;const np=FS_CUR+'/'+n.replace(/[\/\\]/g,'_');"
+    "const d=await (await fetch('/api/fs/mkdir?path='+encodeURIComponent(np))).json();toast(d.ok?'Folder created':'Failed to create folder',!d.ok);fsRefresh();}"
+    "async function fsRename(ep,en){const oldN=decodeURIComponent(en);const n=prompt(LANG==='ar'?'الاسم الجديد:':'New name:',oldN);if(!n||n===oldN)return;const np=FS_CUR+'/'+n.replace(/[\/\\]/g,'_');"
+    "const d=await (await fetch('/api/fs/rename?from='+ep+'&to='+encodeURIComponent(np))).json();toast(d.ok?'Renamed':'Rename failed',!d.ok);fsRefresh();loadPkgs();}"
+    "async function fsDel(ep,en){if(!confirm((LANG==='ar'?'حذف ':'Delete ')+decodeURIComponent(en)+'?'))return;"
+    "const d=await (await fetch('/api/fs/delete?path='+ep)).json();toast(d.ok?'Deleted':'Delete failed',!d.ok);fsRefresh();loadPkgs();stat();}"
+    "function fsUploadHere(inp){const f=inp.files[0];if(!f)return;const xhr=new XMLHttpRequest();const t0=Date.now();"
+    "xhr.open('POST','/api/upload?name='+encodeURIComponent(f.name)+'&dir='+encodeURIComponent(FS_CUR),true);"
+    "xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=(e.loaded/e.total)*100;const sp=(e.loaded/1048576)/Math.max(0.1,(Date.now()-t0)/1000);"
+    "document.getElementById('b_up').style.width=p.toFixed(1)+'%';document.getElementById('t_up_pct').textContent=p.toFixed(0)+'%';"
+    "document.getElementById('t_up_stage').textContent=f.name+' · '+sp.toFixed(1)+' MB/s';}};"
+    "xhr.onload=()=>{inp.value='';try{const d=JSON.parse(xhr.responseText);toast(d.ok?('Uploaded to '+FS_CUR):('Upload failed: '+(d.error||'')),!d.ok);fsRefresh();loadPkgs();}catch(e){toast('Bad response',true);}};"
+    "xhr.onerror=()=>{inp.value='';toast('Upload error',true);};toast('Uploading to '+FS_CUR+'...');xhr.send(f);}"
+    "let ST_IP='';async function loadStreamInfo(){try{const d=await (await fetch('/api/stream/info')).json();if(d.ok){ST_IP=d.ip;document.getElementById('st_ip').textContent=d.ip;}}catch(e){}}"
+    "function copyStreamIp(){if(!ST_IP){toast('Refresh info first',true);return;}if(navigator.clipboard)navigator.clipboard.writeText(ST_IP);toast('Copied IP: '+ST_IP);}"
+    "let TXT_EP='';async function fsOpenText(ep,en){try{const r=await fetch('/api/fs/download?inline=1&path='+ep);if(!r.ok){toast('Cannot open file',true);return;}const t=await r.text();TXT_EP=ep;document.getElementById('txtTitle').textContent=decodeURIComponent(en);document.getElementById('txtArea').value=t;document.getElementById('txtModal').style.display='flex';}catch(e){toast('Read error',true);}}"
+    "async function fsSaveText(){if(!TXT_EP)return;const body=document.getElementById('txtArea').value;const d=await (await fetch('/api/fs/write?path='+TXT_EP,{method:'POST',headers:{'Content-Type':'text/plain'},body})).json();toast(d.ok?'Saved!':('Save failed: '+(d.error||'')),!d.ok);if(d.ok){document.getElementById('txtModal').style.display='none';fsRefresh();}}"
+    "(function(){const card=document.getElementById('fsCard');if(!card)return;['dragenter','dragover'].forEach(ev=>card.addEventListener(ev,e=>{e.preventDefault();card.classList.add('fsDrop');}));['dragleave','drop'].forEach(ev=>card.addEventListener(ev,e=>{e.preventDefault();card.classList.remove('fsDrop');}));card.addEventListener('drop',e=>{const f=e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0];if(f)fsUploadHere({files:[f],value:''});});})();"
+    "stat();loadPkgs();loadSaves();fsRefresh();loadStreamInfo();setInterval(stat,1000);"
             "</script></body></html>";
         sendHttpResponse(cfd, "200 OK", "text/html; charset=utf-8", html, strlen(html));
     }
