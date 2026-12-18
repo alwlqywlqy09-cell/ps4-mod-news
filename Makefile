@@ -4,21 +4,23 @@ CXX       := clang++
 LD        := ld.lld
 
 TITLE      := NEXORA GAME STUDIO
-VERSION    := 01.00
+VERSION    := 01.03
 TITLE_ID   := BREW00001
 CONTENT_ID := IV0000-$(TITLE_ID)_00-MYPS4HOMEBREW000
 
 ODIR := build
 SDIR := src
 JBCDIR := libjbc
+MBEDDIR := third_party/mbedtls
 
-LIBS := -lc -lkernel -lc++ -lm \
+LIBS := -L$(MBEDDIR)/lib -lmbedtls_all \
+        -lc -lkernel -lc++ -lm \
         -lSceVideoOut -lSceGnmDriver -lSceSysmodule \
         -lScePad -lSceUserService -lSceSystemService \
         -lSceAudioOut -lSceIme -lSDL2
 
 CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -O2 \
-            -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include -I$(JBCDIR)
+            -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include -I$(JBCDIR) -I$(MBEDDIR)/include
 CXXFLAGS := $(CFLAGS) -isystem $(TOOLCHAIN)/include/c++/v1 -std=c++17
 LDFLAGS  := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
             -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
