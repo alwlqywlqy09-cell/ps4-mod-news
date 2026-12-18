@@ -19,6 +19,7 @@
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/error.h"
+#include "mbedtls/sha256.h"
 
 #ifndef DT_DIR
 #define DT_DIR 4
@@ -41,7 +42,7 @@ extern "C" {
 #undef pid_t
 }
 
-static const char* APP_VERSION_STR = "v01.03";
+static const char* APP_VERSION_STR = "v01.04";
 static const int SCREEN_W = 1920;
 static const int SCREEN_H = 1080;
 static const int MAX_GAMES = 256;
@@ -1744,6 +1745,12 @@ static uint64_t g_dlBytes = 0;
 static uint64_t g_dlTotal = 0;
 static char g_dlName[160] = "";
 static char g_dlStage[96] = "IDLE";
+static double g_dlSpeedMBps = 0.0;
+static int g_dlEtaSec = 0;
+static bool g_dlResumed = false;
+static const int MAX_DL_QUEUE = 16;
+static char g_dlQueue[MAX_DL_QUEUE][1024];
+static int g_dlQueueCount = 0;
 
 // Hardware entropy callback required by MBEDTLS_ENTROPY_HARDWARE_ALT on OpenOrbis PS4
 extern "C" int mbedtls_hardware_poll(void* data, unsigned char* output, size_t len, size_t* olen) {
@@ -2096,24 +2103,35 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         }
 
         // Send HTTP/1.1 GET request
-        char reqBuf[1600];
+        uint64_t resumeOffset = 0;
+        int probeFd = open(partPath, O_RDONLY);
+        if (probeFd >= 0) {
+            off_t sz = lseek(probeFd, 0, SEEK_END);
+            if (sz > 0) resumeOffset = (uint64_t)sz;
+            close(probeFd);
+        }
+        char rangeHdr[96] = "";
+        if (resumeOffset > 0) snprintf(rangeHdr, sizeof(rangeHdr), "Range: bytes=%llu-\r\n", (unsigned long long)resumeOffset);
+        char reqBuf[1800];
         int reqLen = 0;
         if ((isHttps && port == 443) || (!isHttps && port == 80)) {
             reqLen = snprintf(reqBuf, sizeof(reqBuf),
                 "GET %s HTTP/1.1\r\n"
                 "Host: %s\r\n"
-                "User-Agent: Mozilla/5.0 (PlayStation 4) NEXORA/1.03\r\n"
+                "User-Agent: Mozilla/5.0 (PlayStation 4) NEXORA/1.04\r\n"
                 "Accept: */*\r\n"
+                "%s"
                 "Connection: close\r\n\r\n",
-                path, host);
+                path, host, rangeHdr);
         } else {
             reqLen = snprintf(reqBuf, sizeof(reqBuf),
                 "GET %s HTTP/1.1\r\n"
                 "Host: %s:%d\r\n"
-                "User-Agent: Mozilla/5.0 (PlayStation 4) NEXORA/1.03\r\n"
+                "User-Agent: Mozilla/5.0 (PlayStation 4) NEXORA/1.04\r\n"
                 "Accept: */*\r\n"
+                "%s"
                 "Connection: close\r\n\r\n",
-                path, host, port);
+                path, host, port, rangeHdr);
         }
 
         if (nexoraStreamWriteAll(fd, isHttps, &ssl, (const uint8_t*)reqBuf, (size_t)reqLen) <= 0) {
@@ -2225,8 +2243,22 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
             return -(status > 0 ? status : 2006);
         }
 
-        g_dlTotal = hasContentLen ? contentLen : 0;
-        int outFd = open(partPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        bool resuming = (status == 206 && resumeOffset > 0);
+        g_dlResumed = resuming;
+        uint64_t baseOffset = resuming ? resumeOffset : 0;
+        if (hasContentLen) g_dlTotal = resuming ? (baseOffset + contentLen) : contentLen;
+        else g_dlTotal = 0;
+        if (status == 416 && resumeOffset > 0) {
+            unlink(destPath);
+            if (rename(partPath, destPath) == 0) {
+                if (tlsInited) { mbedtls_ssl_close_notify(&ssl); mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy); }
+                close(fd);
+                if (outBytes) *outBytes = resumeOffset;
+                g_dlActive = false; g_dlBytes = resumeOffset; g_dlTotal = resumeOffset; snprintf(g_dlStage, sizeof(g_dlStage), "DONE");
+                return 0;
+            }
+        }
+        int outFd = resuming ? open(partPath, O_WRONLY | O_APPEND, 0666) : open(partPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (outFd < 0) {
             if (tlsInited) {
                 mbedtls_ssl_close_notify(&ssl);
@@ -2239,7 +2271,9 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
             return -1004;
         }
 
-        snprintf(g_dlStage, sizeof(g_dlStage), "DOWNLOADING");
+        snprintf(g_dlStage, sizeof(g_dlStage), resuming ? "RESUMING" : "DOWNLOADING");
+        struct timeval dlStartTv; gettimeofday(&dlStartTv, nullptr);
+        g_dlSpeedMBps = 0.0; g_dlEtaSec = 0;
         size_t wpos = 0;
         uint64_t total = 0;
         bool writeOk = true;
@@ -2262,7 +2296,13 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
                 if (r == 0) break;
                 if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, sizeof(dlWriteBuf), rxBuf, (size_t)r)) { writeOk = false; break; }
                 total += (uint64_t)r;
-                g_dlBytes = total;
+                g_dlBytes = baseOffset + total;
+                struct timeval nowTv; gettimeofday(&nowTv, nullptr);
+                double elapsed = (double)(nowTv.tv_sec - dlStartTv.tv_sec) + (double)(nowTv.tv_usec - dlStartTv.tv_usec) / 1000000.0;
+                if (elapsed > 0.25) {
+                    g_dlSpeedMBps = ((double)total / 1048576.0) / elapsed;
+                    if (g_dlTotal > g_dlBytes && g_dlSpeedMBps > 0.01) g_dlEtaSec = (int)(((double)(g_dlTotal - g_dlBytes) / 1048576.0) / g_dlSpeedMBps);
+                }
             }
         } else {
             // Simple chunked transfer-encoding decoder
@@ -2339,7 +2379,7 @@ chunk_done:;
 
         bool incomplete = (hasContentLen && total < contentLen);
         if (!writeOk || readErr < 0 || incomplete || total == 0) {
-            unlink(partPath);
+            if (!incomplete && readErr >= 0) unlink(partPath); // Keep .part for Resume on network drop!
             if (outStage) *outStage = !writeOk ? "disk_write" : (readErr < 0 ? "stream_read" : (incomplete ? "incomplete" : "empty_file"));
             g_dlActive = false;
             snprintf(g_dlStage, sizeof(g_dlStage), incomplete ? "INCOMPLETE" : (readErr < 0 ? "READ ERR" : "WRITE ERR"));
@@ -2353,8 +2393,8 @@ chunk_done:;
             return -2008;
         }
 
-        if (outBytes) *outBytes = total;
-        g_dlActive = false;
+        if (outBytes) *outBytes = baseOffset + total;
+        g_dlActive = false; g_dlEtaSec = 0;
         snprintf(g_dlStage, sizeof(g_dlStage), "DONE");
         return 0;
     }
@@ -2362,6 +2402,141 @@ chunk_done:;
     if (outStage) *outStage = "too_many_redirects";
     g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "MAX REDIR");
     return -2009;
+}
+
+static bool computeFileSha256(const char* path, char outHex[65], uint64_t* outSize) {
+    if (outSize) *outSize = 0;
+    if (!path || !outHex) return false;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    static uint8_t sbuf[256 * 1024];
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts_ret(&ctx, 0); // 0 = SHA-256
+    uint64_t total = 0;
+    ssize_t r;
+    while ((r = read(fd, sbuf, sizeof(sbuf))) > 0) {
+        mbedtls_sha256_update_ret(&ctx, sbuf, (size_t)r);
+        total += (uint64_t)r;
+    }
+    close(fd);
+    if (r < 0) { mbedtls_sha256_free(&ctx); return false; }
+    unsigned char hash[32];
+    mbedtls_sha256_finish_ret(&ctx, hash);
+    mbedtls_sha256_free(&ctx);
+    static const char* hx = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        outHex[i * 2] = hx[(hash[i] >> 4) & 0xF];
+        outHex[i * 2 + 1] = hx[hash[i] & 0xF];
+    }
+    outHex[64] = '\0';
+    if (outSize) *outSize = total;
+    return true;
+}
+
+static void cleanupPartFilesInDir(const char* dirPath, int* outCount, uint64_t* outBytes) {
+    DIR* d = opendir(dirPath);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        size_t nl = strlen(ent->d_name);
+        if (nl > 5 && strcmp(ent->d_name + nl - 5, ".part") == 0) {
+            char full[600];
+            snprintf(full, sizeof(full), "%s/%s", dirPath, ent->d_name);
+            int fd = open(full, O_RDONLY);
+            uint64_t fsz = 0;
+            if (fd >= 0) {
+                off_t sz = lseek(fd, 0, SEEK_END);
+                if (sz > 0) fsz = (uint64_t)sz;
+                close(fd);
+            }
+            if (unlink(full) == 0) {
+                if (outCount) (*outCount)++;
+                if (outBytes) (*outBytes) += fsz;
+            }
+        }
+    }
+    closedir(d);
+}
+
+static const char* nexoraMapFileDir(const char* key) {
+    if (!key) return nullptr;
+    if (strcmp(key, "pkgs") == 0) return NEXORA_PKGS_DIR;
+    if (strcmp(key, "saves") == 0) return SAVE_BACKUP_INTERNAL;
+    if (strcmp(key, "icons") == 0) return CUSTOM_ICONS_DIR;
+    if (strcmp(key, "pics") == 0) return CUSTOM_PICS_DIR;
+    if (strcmp(key, "uploads") == 0) return "/data/NEXORA/uploads";
+    return nullptr;
+}
+
+static bool nexoraSafeFilename(const char* name) {
+    if (!name || !name[0]) return false;
+    if (strstr(name, "..") != nullptr) return false;
+    if (strchr(name, '/') != nullptr || strchr(name, '\\') != nullptr) return false;
+    return true;
+}
+
+static bool fetchOtaLatestTag(char* outTag, size_t tagSz) {
+    if (!outTag || tagSz < 4) return false;
+    outTag[0] = '\0';
+    struct in_addr addr;
+    memset(&addr, 0, sizeof(addr));
+    if (nexoraResolveHost("api.github.com", &addr) != 0) return false;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv; tv.tv_sec = 15; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sin; memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET; sin.sin_port = htons(443); sin.sin_addr = addr;
+    if (connect(fd, (struct sockaddr*)&sin, sizeof(sin)) != 0) { close(fd); return false; }
+
+    mbedtls_entropy_context entropy; mbedtls_ctr_drbg_context drbg;
+    mbedtls_ssl_context ssl; mbedtls_ssl_config conf;
+    mbedtls_entropy_init(&entropy); mbedtls_ctr_drbg_init(&drbg);
+    mbedtls_ssl_init(&ssl); mbedtls_ssl_config_init(&conf);
+    const char* pers = "nexora_ota";
+    if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, (const unsigned char*)pers, strlen(pers)) != 0 ||
+        mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
+        mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy); close(fd); return false;
+    }
+    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+    mbedtls_ssl_setup(&ssl, &conf);
+    mbedtls_ssl_set_hostname(&ssl, "api.github.com");
+    mbedtls_ssl_set_bio(&ssl, &fd, nexoraTlsSend, nexoraTlsRecv, nullptr);
+    int mr;
+    while ((mr = mbedtls_ssl_handshake(&ssl)) != 0) {
+        if (mr != MBEDTLS_ERR_SSL_WANT_READ && mr != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy); close(fd); return false;
+        }
+    }
+    const char* req = "GET /repos/alwlqywlqy09-cell/ps4-mod-news/releases/latest HTTP/1.1\r\nHost: api.github.com\r\nUser-Agent: NEXORA-PS4/1.04\r\nConnection: close\r\n\r\n";
+    nexoraStreamWriteAll(fd, true, &ssl, (const uint8_t*)req, strlen(req));
+    static char resp[16384];
+    size_t pos = 0;
+    while (pos < sizeof(resp) - 1) {
+        int r = nexoraStreamRead(fd, true, &ssl, (uint8_t*)resp + pos, sizeof(resp) - 1 - pos);
+        if (r <= 0) break;
+        pos += (size_t)r;
+    }
+    resp[pos] = '\0';
+    mbedtls_ssl_close_notify(&ssl);
+    mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+    close(fd);
+    const char* p = strstr(resp, "\"tag_name\"");
+    if (!p) return false;
+    p = strchr(p + 10, '"');
+    if (!p) return false;
+    p++;
+    const char* q = strchr(p, '"');
+    if (!q || q == p) return false;
+    size_t len = (size_t)(q - p);
+    if (len >= tagSz) len = tagSz - 1;
+    memcpy(outTag, p, len);
+    outTag[len] = '\0';
+    return true;
 }
 
 static void appendSaveJsonDir(const char* dirPath, const char* loc, char* out, size_t outSz, size_t* pos, bool* first) {
@@ -2642,14 +2817,15 @@ static void pollWebServer() {
         refreshSystemStats(false);
         char json[840];
         int jlen = snprintf(json, sizeof(json),
-            "{\"ver\":\"%s\",\"fw\":\"%s\",\"cpu\":%d,\"soc\":%d,\"fan\":%d,\"hdd_free\":%llu,\"hdd_total\":%llu,\"usb_free\":%llu,\"usb_total\":%llu,\"games\":%d,\"ip\":\"%s\",\"last\":\"%s\",\"dl_active\":%s,\"dl_bytes\":%llu,\"dl_total\":%llu,\"dl_stage\":\"%s\",\"dl_name\":\"%s\"}",
+            "{\"ver\":\"%s\",\"fw\":\"%s\",\"cpu\":%d,\"soc\":%d,\"fan\":%d,\"hdd_free\":%llu,\"hdd_total\":%llu,\"usb_free\":%llu,\"usb_total\":%llu,\"games\":%d,\"ip\":\"%s\",\"last\":\"%s\",\"dl_active\":%s,\"dl_bytes\":%llu,\"dl_total\":%llu,\"dl_stage\":\"%s\",\"dl_name\":\"%s\",\"dl_speed\":%.2f,\"dl_eta\":%d,\"dl_resumed\":%s,\"q_count\":%d}",
             APP_VERSION_STR, g_fwVersion, g_cpuTempC, g_socTempC, g_fanTargetC,
             (unsigned long long)g_hddFreeGB, (unsigned long long)g_hddTotalGB,
             (unsigned long long)g_usbFreeGB, (unsigned long long)g_usbTotalGB,
             g_gameCount, g_ps4IpStr, g_webLastEvent,
             g_dlActive ? "true" : "false",
             (unsigned long long)g_dlBytes, (unsigned long long)g_dlTotal,
-            g_dlStage, g_dlName);
+            g_dlStage, g_dlName, g_dlSpeedMBps, g_dlEtaSec,
+            g_dlResumed ? "true" : "false", g_dlQueueCount);
         sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jlen);
     } else if (strcmp(path, "/api/fan") == 0) {
         char tbuf[16] = "";
@@ -2687,11 +2863,128 @@ static void pollWebServer() {
             const char* err = "{\"ok\":false,\"error\":\"missing path\"}";
             sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
         }
+    } else if (strcmp(path, "/api/pkg/sha256") == 0) {
+        char pkgPath[512] = "";
+        if (getQueryParam(query, "path", pkgPath, sizeof(pkgPath)) && pkgPath[0] == '/' && strstr(pkgPath, "..") == nullptr) {
+            char hex[65] = ""; uint64_t fsz = 0;
+            bool ok = computeFileSha256(pkgPath, hex, &fsz);
+            char json[256];
+            int jl = snprintf(json, sizeof(json), "{\"ok\":%s,\"sha256\":\"%s\",\"bytes\":%llu}", ok ? "true" : "false", ok ? hex : "", (unsigned long long)fsz);
+            sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+        } else {
+            const char* err = "{\"ok\":false,\"error\":\"invalid path\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        }
+    } else if (strcmp(path, "/api/system/cleanup") == 0) {
+        int removed = 0; uint64_t freed = 0;
+        cleanupPartFilesInDir(NEXORA_PKGS_DIR, &removed, &freed);
+        cleanupPartFilesInDir("/data/NEXORA/uploads", &removed, &freed);
+        char json[160];
+        int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"removed\":%d,\"freed_mb\":%.2f}", removed, (double)freed / 1048576.0);
+        sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+    } else if (strcmp(path, "/api/update/check") == 0) {
+        char latest[64] = "";
+        bool ok = fetchOtaLatestTag(latest, sizeof(latest));
+        char json[256];
+        int jl = snprintf(json, sizeof(json), "{\"ok\":%s,\"current\":\"%s\",\"latest\":\"%s\"}", ok ? "true" : "false", APP_VERSION_STR, ok ? latest : "");
+        sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+    } else if (strcmp(path, "/api/queue/add") == 0) {
+        char u[1024] = "";
+        if (getQueryParam(query, "url", u, sizeof(u)) && (strncmp(u, "http://", 7) == 0 || strncmp(u, "https://", 8) == 0)) {
+            if (g_dlQueueCount < MAX_DL_QUEUE) {
+                snprintf(g_dlQueue[g_dlQueueCount++], sizeof(g_dlQueue[0]), "%s", u);
+                char json[120];
+                int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"count\":%d}", g_dlQueueCount);
+                sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+            } else {
+                const char* err = "{\"ok\":false,\"error\":\"queue full\"}";
+                sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+            }
+        } else {
+            const char* err = "{\"ok\":false,\"error\":\"invalid url\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        }
+    } else if (strcmp(path, "/api/queue/list") == 0) {
+        static char json[16384];
+        size_t pos = 0;
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
+        for (int i = 0; i < g_dlQueueCount; i++) {
+            pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "%s\"%s\"", i == 0 ? "" : ",", g_dlQueue[i]);
+        }
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
+        sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+    } else if (strcmp(path, "/api/queue/clear") == 0) {
+        g_dlQueueCount = 0;
+        const char* ok = "{\"ok\":true,\"count\":0}";
+        sendHttpResponse(cfd, "200 OK", "application/json", ok, strlen(ok));
+    } else if (strcmp(path, "/api/queue/run") == 0) {
+        int done = 0, failed = 0;
+        while (g_dlQueueCount > 0) {
+            char qurl[1024];
+            snprintf(qurl, sizeof(qurl), "%s", g_dlQueue[0]);
+            for (int i = 1; i < g_dlQueueCount; i++) snprintf(g_dlQueue[i - 1], sizeof(g_dlQueue[0]), "%s", g_dlQueue[i]);
+            g_dlQueueCount--;
+            const char* base = strrchr(qurl, '/');
+            char fname[180] = "queued.pkg";
+            if (base && base[1]) {
+                snprintf(fname, sizeof(fname), "%s", base + 1);
+                char* qm = strchr(fname, '?'); if (qm) *qm = '\0';
+            }
+            char dest[512]; snprintf(dest, sizeof(dest), "%s/%s", NEXORA_PKGS_DIR, fname);
+            uint64_t b = 0; const char* st = "";
+            if (downloadUrlToFile(qurl, dest, &b, &st) == 0) { installPkgFile(dest); done++; }
+            else failed++;
+        }
+        char json[120];
+        int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"done\":%d,\"failed\":%d}", done, failed);
+        sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+    } else if (strcmp(path, "/api/files/list") == 0) {
+        char dkey[32] = "pkgs";
+        getQueryParam(query, "dir", dkey, sizeof(dkey));
+        const char* root = nexoraMapFileDir(dkey);
+        if (!root) {
+            const char* err = "{\"ok\":false,\"error\":\"bad dir\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            static char json[12288];
+            size_t pos = 0; bool first = true;
+            pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
+            DIR* d = opendir(root);
+            if (d) {
+                struct dirent* ent;
+                while ((ent = readdir(d)) != nullptr && pos < sizeof(json) - 256) {
+                    if (ent->d_name[0] == '.') continue;
+                    char full[600]; snprintf(full, sizeof(full), "%s/%s", root, ent->d_name);
+                    int fd = open(full, O_RDONLY); uint64_t fsz = 0;
+                    if (fd >= 0) { off_t s = lseek(fd, 0, SEEK_END); if (s > 0) fsz = (uint64_t)s; close(fd); }
+                    pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "%s{\"name\":\"%s\",\"mb\":%.2f}", first ? "" : ",", ent->d_name, (double)fsz / 1048576.0);
+                    first = false;
+                }
+                closedir(d);
+            }
+            pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
+            sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+        }
+    } else if (strcmp(path, "/api/files/delete") == 0) {
+        char dkey[32] = "", fname[256] = "";
+        getQueryParam(query, "dir", dkey, sizeof(dkey));
+        getQueryParam(query, "name", fname, sizeof(fname));
+        const char* root = nexoraMapFileDir(dkey);
+        if (!root || !nexoraSafeFilename(fname)) {
+            const char* err = "{\"ok\":false,\"error\":\"invalid target\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else {
+            char full[600]; snprintf(full, sizeof(full), "%s/%s", root, fname);
+            bool ok = (unlink(full) == 0);
+            char json[120];
+            int jl = snprintf(json, sizeof(json), "{\"ok\":%s}", ok ? "true" : "false");
+            sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+        }
     } else {
         static const char* html =
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1\">"
-            "<title>NEXORA Web Studio v01.03</title>"
+            "<title>NEXORA Web Studio v01.04</title>"
             "<style>"
             ":root{--bg:#070d19;--card:#0f192d;--brd:#233b63;--acc:#36d1ff;--ok:#3ff0a5;--warn:#ffd166;--err:#ff5c77;--txt:#eaf2ff;--mut:#8aa4cb}"
             "*{box-sizing:border-box}body{background:radial-gradient(circle at top,#102344,#070d19 60%);color:var(--txt);font-family:system-ui,-apple-system,sans-serif;margin:0;padding:12px;min-height:100vh}"
@@ -2743,7 +3036,8 @@ static void pollWebServer() {
             "<button data-t=75 onclick=setFan(75)>75&deg;C</button>"
             "<button data-t=79 class=g onclick=setFan(79)>79&deg;C</button></div></div>"
 
-            "<div class=card><h2>PKG Installer (/data &amp; /mnt/usb0)</h2>"
+            "<div class=card><h2>System Tools &amp; Queue (v01.04)</h2><div class=row><button onclick=addQ()>+ QUEUE URL</button><button class=g onclick=runQ()>RUN QUEUE (<span id=qc>0</span>)</button><button onclick=clearQ()>CLEAR Q</button></div><div class=row style=margin-top:8px><button onclick=cleanTemp()>CLEAN .PART</button><button onclick=checkOta()>CHECK UPDATE</button><button onclick=loadFiles()>FILES (PKGS)</button></div><div id=filesBox class=meta style=margin-top:8px></div></div>
+            <div class=card><h2>PKG Installer (/data &amp; /mnt/usb0)</h2>"
             "<button style=width:100%;margin-bottom:6px onclick=loadPkgs()>REFRESH PKG LIST</button>"
             "<div id=pkgs class=meta>Loading...</div></div>"
 
@@ -2753,7 +3047,7 @@ static void pollWebServer() {
 
             "<script>"
             "let LANG=(navigator.language||'en').toLowerCase().startsWith('ar')?'ar':'en';"
-            "const TR={ar:{h:['مراقبة الجهاز الحية','تحميل رابط PKG مباشر','رفع ملف إلى PS4 (سرعة عالية)','التحكم بالمروحة (/dev/icc_fan)','مثبّت PKG (/data/NEXORA/pkgs)','نسخ التخزينات الاحتياطية'],dl:'تحميل وتثبيت على PS4',up:'رفع إلى PS4',rf:'تحديث القائمة',rs:'تحديث التخزينات'},en:{h:['Live Console Monitor','Direct PKG URL Download','Upload File to PS4 (Fast 1MB Buf)','Fan Control (/dev/icc_fan)','PKG Installer (/data & /mnt/usb0)','Save Backups'],dl:'DOWNLOAD & INSTALL TO PS4',up:'UPLOAD (200GB OK · /data/NEXORA/)',rf:'REFRESH PKG LIST',rs:'REFRESH SAVES'}};"
+            "const TR={ar:{h:['مراقبة الجهاز الحية','تحميل رابط PKG مباشر','رفع ملف إلى PS4 (سرعة عالية)','التحكم بالمروحة (/dev/icc_fan)','أدوات النظام وقائمة الانتظار (v01.04)','مثبّت PKG (/data/NEXORA/pkgs)','نسخ التخزينات الاحتياطية'],dl:'تحميل وتثبيت على PS4',up:'رفع إلى PS4',rf:'تحديث القائمة',rs:'تحديث التخزينات'},en:{h:['Live Console Monitor','Direct PKG URL Download','Upload File to PS4 (Fast 1MB Buf)','Fan Control (/dev/icc_fan)','System Tools & Queue (v01.04)','PKG Installer (/data & /mnt/usb0)','Save Backups'],dl:'DOWNLOAD & INSTALL TO PS4',up:'UPLOAD (200GB OK · /data/NEXORA/)',rf:'REFRESH PKG LIST',rs:'REFRESH SAVES'}};"
             "function applyLang(){const ar=LANG==='ar';document.documentElement.dir=ar?'rtl':'ltr';document.documentElement.lang=LANG;const t=TR[LANG];const hs=document.querySelectorAll('h2');hs.forEach((e,i)=>{if(t.h[i])e.textContent=t.h[i]});const bdl=document.querySelector('button[onclick=\"dl()\"]');if(bdl)bdl.textContent=t.dl;const bup=document.querySelector('button[onclick=\"up()\"]');if(bup)bup.textContent=t.up;const brf=document.querySelector('button[onclick=\"loadPkgs()\"]');if(brf)brf.textContent=t.rf;const brs=document.querySelector('button[onclick=\"loadSaves()\"]');if(brs)brs.textContent=t.rs;document.getElementById('langBtn').textContent=ar?'EN':'عربي';}"
             "function toggleLang(){LANG=LANG==='ar'?'en':'ar';applyLang();}"
             "applyLang();"
@@ -2769,7 +3063,7 @@ static void pollWebServer() {
             "document.querySelectorAll('#fanBtns button').forEach(b=>b.classList.toggle('active',Number(b.dataset.t)===d.fan));"
             "if(d.dl_active||d.dl_bytes>0){const pct=d.dl_total>0?Math.min(100,(d.dl_bytes/d.dl_total)*100):0;"
             "document.getElementById('b_dl').style.width=(d.dl_total>0?pct.toFixed(1):25)+'%';"
-            "document.getElementById('t_dl_stage').textContent=d.dl_stage+' ('+(d.dl_bytes/1048576).toFixed(1)+' MB)';"
+            "document.getElementById('qc').textContent=d.q_count||0;const sp=(d.dl_speed>0?(' · '+d.dl_speed.toFixed(1)+' MB/s'):'')+(d.dl_eta>0?(' · ETA '+d.dl_eta+'s'):'');document.getElementById('t_dl_stage').textContent=d.dl_stage+(d.dl_resumed?' (RESUME)':'')+' ('+(d.dl_bytes/1048576).toFixed(1)+' MB)'+sp;"
             "document.getElementById('t_dl_pct').textContent=d.dl_total>0?pct.toFixed(0)+'%':'...';}"
             "}catch(e){}}"
             "async function setFan(t){const d=await (await fetch('/api/fan?temp='+t)).json();toast(d.ok?'Fan threshold set to '+d.fan+' C':'Fan error: '+d.ret,!d.ok);stat();}"
@@ -2792,8 +3086,8 @@ static void pollWebServer() {
             "xhr.onerror=()=>toast('Upload network error (check Wi-Fi / file size)',true);"
             "toast('Uploading '+f.name+'...');xhr.send(f);}"
             "async function loadPkgs(){try{const l=await (await fetch('/api/pkgs')).json();"
-            "document.getElementById('pkgs').innerHTML=l.length?l.map(p=>`<div class=item><div><b>${p.name}</b><div class=meta>${p.mb} MB &middot; <span class=badge>${p.path.startsWith('/mnt/usb0')?'USB0':'HDD'}</span></div></div><button class=g style=flex:0;padding:8px 12px onclick=\"inst('${encodeURIComponent(p.path)}')\">INSTALL</button></div>`).join(''):'No .pkg files found';}catch(e){}}"
-            "async function inst(p){toast('Starting install...');const d=await (await fetch('/api/install?path='+p)).json();toast(d.ok?'Install started! Check PS4 notifications':'Install failed: '+d.hex,!d.ok);}"
+            "document.getElementById('pkgs').innerHTML=l.length?l.map(p=>`<div class=item><div><b>${p.name}</b><div class=meta>${p.mb} MB &middot; <span class=badge>${p.path.startsWith('/mnt/usb0')?'USB0':'HDD'}</span></div></div><div style=display:flex;gap:6px><button style=flex:0;padding:8px 10px onclick=\"sha('${encodeURIComponent(p.path)}')\">SHA</button><button class=g style=flex:0;padding:8px 12px onclick=\"inst('${encodeURIComponent(p.path)}')\">INSTALL</button></div></div>`).join(''):'No .pkg files found';}catch(e){}}"
+            "async function sha(p){toast('Calculating SHA-256...');const d=await (await fetch('/api/pkg/sha256?path='+p)).json();toast(d.ok?'SHA-256: '+d.sha256:'SHA error',!d.ok);}async function cleanTemp(){const d=await (await fetch('/api/system/cleanup')).json();toast('Cleaned '+d.removed+' .part files ('+d.freed_mb+' MB freed)');stat();}async function checkOta(){toast('Checking GitHub releases...');const d=await (await fetch('/api/update/check')).json();toast(d.ok?('Current: '+d.current+' | Latest: '+d.latest):'No release tag found or offline',!d.ok);}async function addQ(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste URL first',true);return;}const d=await (await fetch('/api/queue/add?url='+encodeURIComponent(u))).json();toast(d.ok?'Queued! Total: '+d.count:d.error,!d.ok);stat();}async function clearQ(){await fetch('/api/queue/clear');toast('Queue cleared');stat();}async function runQ(){toast('Running queue sequentially...');const d=await (await fetch('/api/queue/run')).json();toast('Queue done: '+d.done+' ok, '+d.failed+' failed',d.failed>0);loadPkgs();stat();}async function loadFiles(){const l=await (await fetch('/api/files/list?dir=pkgs')).json();document.getElementById('filesBox').innerHTML=l.length?l.map(f=>`<div class=item><span>${f.name} (${f.mb} MB)</span><button style=flex:0;padding:4px 8px;background:#3a1622;color:#ff5c77 onclick=\"delF('pkgs','${encodeURIComponent(f.name)}')\">DEL</button></div>`).join(''):'Empty';}async function delF(dir,n){if(!confirm('Delete '+decodeURIComponent(n)+'?'))return;const d=await (await fetch('/api/files/delete?dir='+dir+'&name='+n)).json();toast(d.ok?'Deleted':'Delete failed',!d.ok);loadFiles();loadPkgs();stat();}async function inst(p){toast('Starting install...');const d=await (await fetch('/api/install?path='+p)).json();toast(d.ok?'Install started! Check PS4 notifications':'Install failed: '+d.hex,!d.ok);}"
             "async function loadSaves(){try{const l=await (await fetch('/api/saves')).json();"
             "document.getElementById('saves').innerHTML=l.length?l.map(s=>`<div class=item><div><b>${s.id}</b><div class=meta>${s.files} files &middot; ${s.mb} MB</div></div><span class=badge>${s.loc}</span></div>`).join(''):'No backups yet';}catch(e){}}"
             "stat();loadPkgs();loadSaves();setInterval(stat,2500);"
