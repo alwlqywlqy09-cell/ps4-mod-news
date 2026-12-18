@@ -17,7 +17,7 @@ LIBS := -L$(MBEDDIR)/lib -lmbedtls_all \
         -lc -lkernel -lc++ -lm \
         -lSceVideoOut -lSceGnmDriver -lSceSysmodule \
         -lScePad -lSceUserService -lSceSystemService \
-        -lSceAudioOut -lSceIme -lSDL2
+        -lSceAudioOut -lSceIme -lSceNet -lSDL2
 
 CFLAGS   := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -O2 \
             -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include -I$(JBCDIR) -I$(MBEDDIR)/include
