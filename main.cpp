@@ -28,6 +28,7 @@ struct NexoraAtomic {
     inline T fetch_add(T v) { return __atomic_fetch_add(&val, v, __ATOMIC_SEQ_CST); }
     inline T fetch_sub(T v) { return __atomic_fetch_sub(&val, v, __ATOMIC_SEQ_CST); }
     inline T operator=(T v) { store(v); return v; }
+    inline operator T() const { return load(); }
 };
 #include <stdarg.h>
 #include "mbedtls/ssl.h"
