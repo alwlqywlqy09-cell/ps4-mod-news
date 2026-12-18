@@ -44,13 +44,14 @@ jobs:
           tar -xzf mbedtls.tar.gz -C mbedtls_src --strip-components=1
           rm mbedtls.tar.gz
           cp -r mbedtls_src/include/mbedtls third_party/mbedtls/include/
+          cp -r mbedtls_src/include/psa third_party/mbedtls/include/
           # Disable OS-specific entropy/net_sockets that fail on FreeBSD/OpenOrbis musl headers
           sed -i 's/^#define MBEDTLS_NET_C/\/\/#define MBEDTLS_NET_C/' third_party/mbedtls/include/mbedtls/config.h
           sed -i 's/^#define MBEDTLS_TIMING_C/\/\/#define MBEDTLS_TIMING_C/' third_party/mbedtls/include/mbedtls/config.h
           sed -i 's/^\/\/#define MBEDTLS_NO_PLATFORM_ENTROPY/#define MBEDTLS_NO_PLATFORM_ENTROPY/' third_party/mbedtls/include/mbedtls/config.h
           grep -q '^#define MBEDTLS_NO_PLATFORM_ENTROPY' third_party/mbedtls/include/mbedtls/config.h || echo '#define MBEDTLS_NO_PLATFORM_ENTROPY' >> third_party/mbedtls/include/mbedtls/config.h
           grep -q '^#define MBEDTLS_ENTROPY_HARDWARE_ALT' third_party/mbedtls/include/mbedtls/config.h || echo '#define MBEDTLS_ENTROPY_HARDWARE_ALT' >> third_party/mbedtls/include/mbedtls/config.h
-          CFLAGS="--target=x86_64-pc-freebsd12-elf -fPIC -O2 -isysroot $OO_PS4_TOOLCHAIN -isystem $OO_PS4_TOOLCHAIN/include -Ithird_party/mbedtls/include -DMBEDTLS_CONFIG_FILE=\"mbedtls/config.h\""
+          CFLAGS="--target=x86_64-pc-freebsd12-elf -fPIC -O2 -isysroot $OO_PS4_TOOLCHAIN -isystem $OO_PS4_TOOLCHAIN/include -Ithird_party/mbedtls/include -Imbedtls_src/library -DMBEDTLS_CONFIG_FILE=\"mbedtls/config.h\""
           mkdir -p mbedtls_obj
           for f in mbedtls_src/library/*.c; do
             base=$(basename "$f" .c)
