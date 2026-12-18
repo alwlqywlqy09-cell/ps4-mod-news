@@ -15,11 +15,12 @@ jobs:
       - name: Install LLVM 18 and build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 make curl git build-essential
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make curl git build-essential
           mkdir -p "$HOME/bin"
           ln -sf /usr/bin/clang-18 "$HOME/bin/clang"
           ln -sf /usr/bin/clang++-18 "$HOME/bin/clang++"
           ln -sf /usr/bin/lld-18 "$HOME/bin/ld.lld"
+          ln -sf /usr/bin/llvm-ar-18 "$HOME/bin/llvm-ar"
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Download OpenOrbis PS4 Toolchain v0.5.4
@@ -34,6 +35,29 @@ jobs:
         run: |
           rm -rf libjbc
           git clone https://github.com/sleirsgoevy/ps4-libjbc.git libjbc
+
+      - name: Build mbedTLS 2.28.8 for OpenOrbis PS4 (Real HTTPS/TLS)
+        run: |
+          rm -rf mbedtls_src third_party/mbedtls
+          curl -L -o mbedtls.tar.gz https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v2.28.8.tar.gz
+          mkdir -p mbedtls_src third_party/mbedtls/lib third_party/mbedtls/include
+          tar -xzf mbedtls.tar.gz -C mbedtls_src --strip-components=1
+          rm mbedtls.tar.gz
+          cp -r mbedtls_src/include/mbedtls third_party/mbedtls/include/
+          # Disable OS-specific entropy/net_sockets that fail on FreeBSD/OpenOrbis musl headers
+          sed -i 's/^#define MBEDTLS_NET_C/\/\/#define MBEDTLS_NET_C/' third_party/mbedtls/include/mbedtls/config.h
+          sed -i 's/^#define MBEDTLS_TIMING_C/\/\/#define MBEDTLS_TIMING_C/' third_party/mbedtls/include/mbedtls/config.h
+          sed -i 's/^\/\/#define MBEDTLS_NO_PLATFORM_ENTROPY/#define MBEDTLS_NO_PLATFORM_ENTROPY/' third_party/mbedtls/include/mbedtls/config.h
+          grep -q '^#define MBEDTLS_NO_PLATFORM_ENTROPY' third_party/mbedtls/include/mbedtls/config.h || echo '#define MBEDTLS_NO_PLATFORM_ENTROPY' >> third_party/mbedtls/include/mbedtls/config.h
+          grep -q '^#define MBEDTLS_ENTROPY_HARDWARE_ALT' third_party/mbedtls/include/mbedtls/config.h || echo '#define MBEDTLS_ENTROPY_HARDWARE_ALT' >> third_party/mbedtls/include/mbedtls/config.h
+          CFLAGS="--target=x86_64-pc-freebsd12-elf -fPIC -O2 -isysroot $OO_PS4_TOOLCHAIN -isystem $OO_PS4_TOOLCHAIN/include -Ithird_party/mbedtls/include -DMBEDTLS_CONFIG_FILE=\"mbedtls/config.h\""
+          mkdir -p mbedtls_obj
+          for f in mbedtls_src/library/*.c; do
+            base=$(basename "$f" .c)
+            clang $CFLAGS -c "$f" -o "mbedtls_obj/${base}.o"
+          done
+          llvm-ar rcs third_party/mbedtls/lib/libmbedtls_all.a mbedtls_obj/*.o
+          rm -rf mbedtls_src mbedtls_obj
 
       - name: Fix folder structure and copy modules
         run: |
