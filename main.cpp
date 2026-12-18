@@ -14,6 +14,11 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
+#include "mbedtls/ssl.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/error.h"
 
 #ifndef DT_DIR
 #define DT_DIR 4
@@ -1740,6 +1745,219 @@ static uint64_t g_dlTotal = 0;
 static char g_dlName[160] = "";
 static char g_dlStage[96] = "IDLE";
 
+// Hardware entropy callback required by MBEDTLS_ENTROPY_HARDWARE_ALT on OpenOrbis PS4
+extern "C" int mbedtls_hardware_poll(void* data, unsigned char* output, size_t len, size_t* olen) {
+    (void)data;
+    size_t got = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        while (got < len) {
+            ssize_t r = read(fd, output + got, len - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+    }
+    if (got < len) {
+        struct timeval tv;
+        gettimeofday(&tv, nullptr);
+        uint64_t seed = ((uint64_t)tv.tv_sec * 1000000ULL) ^ (uint64_t)tv.tv_usec ^ (uint64_t)(uintptr_t)output ^ (uint64_t)len;
+        while (got < len) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            output[got++] = (unsigned char)(seed & 0xFF);
+        }
+    }
+    if (olen) *olen = len;
+    return 0;
+}
+
+typedef int (*NetResolverCreateFn)(const char* name, int memid, int flags);
+typedef int (*NetResolverStartNtoaFn)(int rid, const char* hostname, struct in_addr* addr, int timeout, int retry, int flags);
+typedef int (*NetResolverDestroyFn)(int rid);
+
+static int nexoraResolveHost(const char* host, struct in_addr* outAddr) {
+    if (!host || !outAddr) return -1;
+    if (inet_pton(AF_INET, host, outAddr) == 1) return 0;
+
+    // 1) Native PS4 DNS via libSceNet.sprx
+    ensureNetInitialized();
+    int netMod = sceKernelLoadStartModule("/system/common/lib/libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (netMod < 0) netMod = sceKernelLoadStartModule("libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
+    if (netMod >= 0) {
+        void *sPool = nullptr, *sCreate = nullptr, *sStart = nullptr, *sDestroy = nullptr;
+        sceKernelDlsym(netMod, "sceNetPoolCreate", &sPool);
+        sceKernelDlsym(netMod, "sceNetResolverCreate", &sCreate);
+        sceKernelDlsym(netMod, "sceNetResolverStartNtoa", &sStart);
+        sceKernelDlsym(netMod, "sceNetResolverDestroy", &sDestroy);
+        static int s_dnsPoolId = -1;
+        if (s_dnsPoolId < 0 && sPool) {
+            s_dnsPoolId = ((NetPoolCreateFn)sPool)("nexora_dns", 64 * 1024, 0);
+        }
+        if (s_dnsPoolId >= 0 && sCreate && sStart && sDestroy) {
+            int rid = ((NetResolverCreateFn)sCreate)("nexora_res", s_dnsPoolId, 0);
+            if (rid >= 0) {
+                struct in_addr resolved;
+                memset(&resolved, 0, sizeof(resolved));
+                int r = ((NetResolverStartNtoaFn)sStart)(rid, host, &resolved, 10 * 1000 * 1000, 3, 0);
+                ((NetResolverDestroyFn)sDestroy)(rid);
+                if (r == 0 && resolved.s_addr != 0) {
+                    *outAddr = resolved;
+                    return 0;
+                }
+            }
+        }
+    }
+
+    // 2) Fallback POSIX getaddrinfo
+    struct addrinfo hints, *res = nullptr;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, nullptr, &hints, &res) == 0 && res) {
+        struct sockaddr_in* sin = (struct sockaddr_in*)res->ai_addr;
+        *outAddr = sin->sin_addr;
+        freeaddrinfo(res);
+        return 0;
+    }
+    if (res) freeaddrinfo(res);
+    return -1;
+}
+
+static int nexoraTlsSend(void* ctx, const unsigned char* buf, size_t len) {
+    int fd = *(int*)ctx;
+    ssize_t ret = send(fd, buf, len, 0);
+    if (ret < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_WRITE;
+        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    }
+    return (int)ret;
+}
+
+static int nexoraTlsRecv(void* ctx, unsigned char* buf, size_t len) {
+    int fd = *(int*)ctx;
+    ssize_t ret = recv(fd, buf, len, 0);
+    if (ret < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_READ;
+        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    }
+    return (int)ret;
+}
+
+static int nexoraStrnicmp(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb) return ca - cb;
+        if (ca == 0) return 0;
+    }
+    return 0;
+}
+
+static bool nexoraParseUrl(const char* url, bool* outHttps, char* outHost, size_t hostSz, int* outPort, char* outPath, size_t pathSz) {
+    if (!url || !outHttps || !outHost || !outPort || !outPath) return false;
+    const char* p = url;
+    if (strncmp(p, "https://", 8) == 0) {
+        *outHttps = true;
+        *outPort = 443;
+        p += 8;
+    } else if (strncmp(p, "http://", 7) == 0) {
+        *outHttps = false;
+        *outPort = 80;
+        p += 7;
+    } else {
+        return false;
+    }
+
+    const char* slash = strchr(p, '/');
+    const char* qmark = strchr(p, '?');
+    const char* hostEnd = slash;
+    if (!hostEnd || (qmark && qmark < hostEnd)) hostEnd = qmark;
+    if (!hostEnd) hostEnd = p + strlen(p);
+
+    const char* colon = (const char*)memchr(p, ':', (size_t)(hostEnd - p));
+    size_t hlen = colon ? (size_t)(colon - p) : (size_t)(hostEnd - p);
+    if (hlen == 0 || hlen >= hostSz) return false;
+    memcpy(outHost, p, hlen);
+    outHost[hlen] = '\0';
+
+    if (colon) {
+        int port = atoi(colon + 1);
+        if (port > 0 && port <= 65535) *outPort = port;
+    }
+
+    if (*hostEnd == '/') {
+        snprintf(outPath, pathSz, "%s", hostEnd);
+    } else if (*hostEnd == '?') {
+        snprintf(outPath, pathSz, "/%s", hostEnd);
+    } else {
+        snprintf(outPath, pathSz, "/");
+    }
+    return true;
+}
+
+static bool nexoraBufferedWrite(int fd, uint8_t* wbuf, size_t* wpos, size_t wcap, const uint8_t* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        size_t space = wcap - *wpos;
+        size_t take = (len - off < space) ? (len - off) : space;
+        memcpy(wbuf + *wpos, data + off, take);
+        *wpos += take;
+        off += take;
+        if (*wpos == wcap) {
+            size_t flushed = 0;
+            while (flushed < *wpos) {
+                ssize_t w = write(fd, wbuf + flushed, *wpos - flushed);
+                if (w <= 0) return false;
+                flushed += (size_t)w;
+            }
+            *wpos = 0;
+        }
+    }
+    return true;
+}
+
+static bool nexoraFlushWrite(int fd, uint8_t* wbuf, size_t* wpos) {
+    size_t flushed = 0;
+    while (flushed < *wpos) {
+        ssize_t w = write(fd, wbuf + flushed, *wpos - flushed);
+        if (w <= 0) return false;
+        flushed += (size_t)w;
+    }
+    *wpos = 0;
+    return true;
+}
+
+static int nexoraStreamRead(int fd, bool useHttps, mbedtls_ssl_context* ssl, uint8_t* buf, size_t sz) {
+    if (!useHttps) {
+        ssize_t r = recv(fd, buf, sz, 0);
+        return (int)r;
+    }
+    while (true) {
+        int r = mbedtls_ssl_read(ssl, buf, sz);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+        return r;
+    }
+}
+
+static int nexoraStreamWriteAll(int fd, bool useHttps, mbedtls_ssl_context* ssl, const uint8_t* buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int w = 0;
+        if (!useHttps) {
+            w = (int)send(fd, buf + sent, len - sent, 0);
+        } else {
+            w = mbedtls_ssl_write(ssl, buf + sent, len - sent);
+            if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        }
+        if (w <= 0) return (w == 0) ? -1 : w;
+        sent += (size_t)w;
+    }
+    return (int)sent;
+}
+
 static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* outBytes, const char** outStage) {
     if (outBytes) *outBytes = 0;
     if (outStage) *outStage = "url_check";
@@ -1750,179 +1968,400 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
     g_dlTotal = 0;
     const char* sl = strrchr(destPath, '/');
     snprintf(g_dlName, sizeof(g_dlName), "%s", sl ? (sl + 1) : destPath);
-    snprintf(g_dlStage, sizeof(g_dlStage), "INIT NET/SSL/HTTP");
+    snprintf(g_dlStage, sizeof(g_dlStage), "INIT MBEDTLS");
 
     ensureNetInitialized();
-    int netMod = sceKernelLoadStartModule("/system/common/lib/libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
-    if (netMod < 0) netMod = sceKernelLoadStartModule("libSceNet.sprx", 0, nullptr, 0, nullptr, nullptr);
-    int sslMod = sceKernelLoadStartModule("/system/common/lib/libSceSsl.sprx", 0, nullptr, 0, nullptr, nullptr);
-    if (sslMod < 0) sslMod = sceKernelLoadStartModule("libSceSsl.sprx", 0, nullptr, 0, nullptr, nullptr);
-    int httpMod = sceKernelLoadStartModule("/system/common/lib/libSceHttp.sprx", 0, nullptr, 0, nullptr, nullptr);
-    if (httpMod < 0) httpMod = sceKernelLoadStartModule("libSceHttp.sprx", 0, nullptr, 0, nullptr, nullptr);
-    if (netMod < 0 || sslMod < 0 || httpMod < 0) {
-        if (outStage) *outStage = "load_sprx";
-        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SPRX LOAD ERR");
-        return -1002;
-    }
 
-    void *sPool=nullptr, *sSsl=nullptr, *sHttpInit=nullptr, *sTpl=nullptr, *sConn=nullptr;
-    void *sReq=nullptr, *sSend=nullptr, *sStat=nullptr, *sLen=nullptr, *sRead=nullptr;
-    void *sDelReq=nullptr, *sDelConn=nullptr, *sDelTpl=nullptr;
-    sceKernelDlsym(netMod, "sceNetPoolCreate", &sPool);
-    sceKernelDlsym(sslMod, "sceSslInit", &sSsl);
-    sceKernelDlsym(httpMod, "sceHttpInit", &sHttpInit);
-    sceKernelDlsym(httpMod, "sceHttpCreateTemplate", &sTpl);
-    sceKernelDlsym(httpMod, "sceHttpCreateConnectionWithURL", &sConn);
-    sceKernelDlsym(httpMod, "sceHttpCreateRequestWithURL", &sReq);
-    sceKernelDlsym(httpMod, "sceHttpSendRequest", &sSend);
-    sceKernelDlsym(httpMod, "sceHttpGetStatusCode", &sStat);
-    sceKernelDlsym(httpMod, "sceHttpGetResponseContentLength", &sLen);
-    sceKernelDlsym(httpMod, "sceHttpReadData", &sRead);
-    sceKernelDlsym(httpMod, "sceHttpDeleteRequest", &sDelReq);
-    sceKernelDlsym(httpMod, "sceHttpDeleteConnection", &sDelConn);
-    sceKernelDlsym(httpMod, "sceHttpDeleteTemplate", &sDelTpl);
+    char curUrl[1024];
+    snprintf(curUrl, sizeof(curUrl), "%s", url);
 
-    if (!sPool || !sSsl || !sHttpInit || !sTpl || !sConn || !sReq || !sSend || !sRead) {
-        if (outStage) *outStage = "dlsym";
-        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "DLSYM ERR");
-        return -1003;
-    }
+    char partPath[600];
+    snprintf(partPath, sizeof(partPath), "%s.part", destPath);
 
-    // Reuse initialized contexts across downloads so repeated calls don't exhaust pools
-    static int s_netMemId = -1;
-    static int s_sslCtx = -1;
-    static int s_httpCtx = -1;
-    if (s_netMemId < 0) {
-        s_netMemId = ((NetPoolCreateFn)sPool)("nexora_dl", 128 * 1024, 0);
-        if (s_netMemId < 0) {
-            if (outStage) *outStage = "sceNetPoolCreate";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "NET POOL ERR");
-            return s_netMemId;
+    static uint8_t dlWriteBuf[1024 * 1024]; // 1 MB write coalescing buffer
+    static uint8_t hdrBuf[32768];
+    static uint8_t rxBuf[32768];
+
+    const int maxRedirects = 8;
+    for (int hop = 0; hop <= maxRedirects; hop++) {
+        bool isHttps = false;
+        char host[256] = "";
+        int port = 80;
+        char path[1024] = "/";
+        if (!nexoraParseUrl(curUrl, &isHttps, host, sizeof(host), &port, path, sizeof(path))) {
+            if (outStage) *outStage = "url_parse";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "BAD URL");
+            return -1001;
         }
-    }
-    if (s_sslCtx < 0) {
-        s_sslCtx = ((SslInitFn)sSsl)(512 * 1024);
-        if (s_sslCtx < 0) {
-            if (outStage) *outStage = "sceSslInit";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SSL INIT ERR");
-            return s_sslCtx;
+
+        snprintf(g_dlStage, sizeof(g_dlStage), "DNS RESOLVE");
+        struct in_addr addr;
+        memset(&addr, 0, sizeof(addr));
+        if (nexoraResolveHost(host, &addr) != 0) {
+            if (outStage) *outStage = "dns_resolve";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "DNS ERR");
+            return -2001;
         }
-    }
-    if (s_httpCtx < 0) {
-        s_httpCtx = ((HttpInitFn)sHttpInit)(s_netMemId, s_sslCtx, 512 * 1024);
-        if (s_httpCtx < 0) {
-            if (outStage) *outStage = "sceHttpInit";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "HTTP INIT ERR");
-            return s_httpCtx;
+
+        snprintf(g_dlStage, sizeof(g_dlStage), "TCP CONNECT");
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            if (outStage) *outStage = "tcp_socket";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SOCK ERR");
+            return -2002;
         }
-    }
 
-    // ORBIS_HTTP_VERSION_1_1 = 1 (0 = HTTP/1.0)
-    int tpl = ((HttpCreateTplFn)sTpl)(s_httpCtx, "Mozilla/5.0 (PlayStation 4)", 1, 0);
-    if (tpl < 0) {
-        if (outStage) *outStage = "sceHttpCreateTemplate";
-        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TEMPLATE ERR");
-        return tpl;
-    }
-    // Fix 0x80431068 (SSL certificate/redirect failure on older PS4 root CA stores)
-    void *sRedir = nullptr, *sDisSsl = nullptr, *sSslCb = nullptr;
-    sceKernelDlsym(httpMod, "sceHttpSetAutoRedirect", &sRedir);
-    sceKernelDlsym(httpMod, "sceHttpsDisableOption", &sDisSsl);
-    sceKernelDlsym(httpMod, "sceHttpsSetSslCallback", &sSslCb);
-    if (sRedir) ((HttpSetAutoRedirFn)sRedir)(tpl, 1);
-    if (sDisSsl) ((HttpsDisableOptFn)sDisSsl)(tpl, 0x3F);
-    if (sSslCb) ((HttpsSetSslCbFn)sSslCb)(tpl, nexoraAllowSslCb, nullptr);
+        int rcvBuf = 2 * 1024 * 1024;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+        struct timeval tv;
+        tv.tv_sec = 60;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    int conn = ((HttpCreateConnFn)sConn)(tpl, url, 0);
-    if (conn < 0) {
-        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
-        if (outStage) *outStage = "sceHttpCreateConnectionWithURL";
-        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "CONNECT ERR");
-        return conn;
-    }
-    if (sDisSsl) ((HttpsDisableOptFn)sDisSsl)(conn, 0x3F);
-    if (sSslCb) ((HttpsSetSslCbFn)sSslCb)(conn, nexoraAllowSslCb, nullptr);
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons((uint16_t)port);
+        sin.sin_addr = addr;
 
-    // method 0 = ORBIS_METHOD_GET
-    int req = ((HttpCreateReqFn)sReq)(conn, 0, url, 0);
-    if (req < 0) {
-        if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
-        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
-        if (outStage) *outStage = "sceHttpCreateRequestWithURL";
-        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "REQUEST ERR");
-        return req;
-    }
-    if (sDisSsl) ((HttpsDisableOptFn)sDisSsl)(req, 0x3F);
-    if (sSslCb) ((HttpsSetSslCbFn)sSslCb)(req, nexoraAllowSslCb, nullptr);
-
-    snprintf(g_dlStage, sizeof(g_dlStage), "CONNECTING...");
-    int sret = ((HttpSendReqFn)sSend)(req, nullptr, 0);
-    if (sret < 0) {
-        if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
-        if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
-        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
-        if (outStage) *outStage = "sceHttpSendRequest";
-        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SEND REQ ERR");
-        return sret;
-    }
-
-    int status = 0;
-    if (sStat) ((HttpGetStatusFn)sStat)(req, &status);
-    if (status >= 400) {
-        if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
-        if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
-        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
-        if (outStage) *outStage = "http_status";
-        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "HTTP %d", status);
-        return -status;
-    }
-
-    if (sLen) {
-        int lenRes = 0;
-        uint64_t cl = 0;
-        if (((HttpGetContentLenFn)sLen)(req, &lenRes, &cl) == 0 && cl > 0) g_dlTotal = cl;
-    }
-
-    int outFd = open(destPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (outFd < 0) {
-        if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
-        if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
-        if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
-        if (outStage) *outStage = "open_dest";
-        g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "FILE OPEN ERR");
-        return -1004;
-    }
-
-    snprintf(g_dlStage, sizeof(g_dlStage), "DOWNLOADING");
-    static uint8_t dlBuf[32768];
-    uint64_t total = 0;
-    while (true) {
-        int r = ((HttpReadDataFn)sRead)(req, dlBuf, sizeof(dlBuf));
-        if (r < 0) {
-            total = 0; close(outFd); unlink(destPath);
-            if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
-            if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
-            if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
-            if (outStage) *outStage = "sceHttpReadData";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "READ ERR");
-            return r;
+        if (connect(fd, (struct sockaddr*)&sin, sizeof(sin)) != 0) {
+            close(fd);
+            if (outStage) *outStage = "tcp_connect";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "CONNECT ERR");
+            return -2003;
         }
-        if (r == 0) break;
-        write(outFd, dlBuf, (size_t)r);
-        total += (uint64_t)r;
-        g_dlBytes = total;
-    }
-    fsync(outFd);
-    close(outFd);
-    if (outBytes) *outBytes = total;
 
-    if (sDelReq) ((HttpDeleteIdFn)sDelReq)(req);
-    if (sDelConn) ((HttpDeleteIdFn)sDelConn)(conn);
-    if (sDelTpl) ((HttpDeleteIdFn)sDelTpl)(tpl);
-    g_dlActive = false;
-    snprintf(g_dlStage, sizeof(g_dlStage), (total > 0) ? "DONE" : "EMPTY FILE");
-    if (outStage && total == 0) *outStage = "empty_file";
-    return (total > 0) ? 0 : -1005;
+        mbedtls_entropy_context entropy;
+        mbedtls_ctr_drbg_context drbg;
+        mbedtls_ssl_context ssl;
+        mbedtls_ssl_config conf;
+        bool tlsInited = false;
+
+        if (isHttps) {
+            snprintf(g_dlStage, sizeof(g_dlStage), "TLS HANDSHAKE");
+            mbedtls_entropy_init(&entropy);
+            mbedtls_ctr_drbg_init(&drbg);
+            mbedtls_ssl_init(&ssl);
+            mbedtls_ssl_config_init(&conf);
+            tlsInited = true;
+
+            const char* pers = "nexora_ps4_tls";
+            int mret = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, (const unsigned char*)pers, strlen(pers));
+            if (mret != 0) {
+                mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+                close(fd);
+                if (outStage) *outStage = "tls_seed";
+                g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TLS SEED %d", mret);
+                return mret;
+            }
+
+            mret = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+            if (mret != 0) {
+                mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+                close(fd);
+                if (outStage) *outStage = "tls_config";
+                g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TLS CFG %d", mret);
+                return mret;
+            }
+
+            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+            mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+
+            mret = mbedtls_ssl_setup(&ssl, &conf);
+            if (mret == 0) mret = mbedtls_ssl_set_hostname(&ssl, host); // SNI for modern CDNs/GitHub/Cloudflare
+            if (mret != 0) {
+                mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+                close(fd);
+                if (outStage) *outStage = "tls_setup";
+                g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TLS SETUP %d", mret);
+                return mret;
+            }
+
+            mbedtls_ssl_set_bio(&ssl, &fd, nexoraTlsSend, nexoraTlsRecv, nullptr);
+
+            while ((mret = mbedtls_ssl_handshake(&ssl)) != 0) {
+                if (mret != MBEDTLS_ERR_SSL_WANT_READ && mret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+                    mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                    mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+                    close(fd);
+                    if (outStage) *outStage = "tls_handshake";
+                    g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TLS ERR %d", mret);
+                    return mret;
+                }
+            }
+        }
+
+        // Send HTTP/1.1 GET request
+        char reqBuf[1600];
+        int reqLen = 0;
+        if ((isHttps && port == 443) || (!isHttps && port == 80)) {
+            reqLen = snprintf(reqBuf, sizeof(reqBuf),
+                "GET %s HTTP/1.1\r\n"
+                "Host: %s\r\n"
+                "User-Agent: Mozilla/5.0 (PlayStation 4) NEXORA/1.03\r\n"
+                "Accept: */*\r\n"
+                "Connection: close\r\n\r\n",
+                path, host);
+        } else {
+            reqLen = snprintf(reqBuf, sizeof(reqBuf),
+                "GET %s HTTP/1.1\r\n"
+                "Host: %s:%d\r\n"
+                "User-Agent: Mozilla/5.0 (PlayStation 4) NEXORA/1.03\r\n"
+                "Accept: */*\r\n"
+                "Connection: close\r\n\r\n",
+                path, host, port);
+        }
+
+        if (nexoraStreamWriteAll(fd, isHttps, &ssl, (const uint8_t*)reqBuf, (size_t)reqLen) <= 0) {
+            if (tlsInited) {
+                mbedtls_ssl_close_notify(&ssl);
+                mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+            }
+            close(fd);
+            if (outStage) *outStage = "http_send";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SEND ERR");
+            return -2004;
+        }
+
+        // Read response headers
+        snprintf(g_dlStage, sizeof(g_dlStage), "READING HEADERS");
+        size_t hlen = 0;
+        size_t hdrEndPos = 0;
+        while (hlen < sizeof(hdrBuf) - 1) {
+            int r = nexoraStreamRead(fd, isHttps, &ssl, hdrBuf + hlen, sizeof(hdrBuf) - 1 - hlen);
+            if (r <= 0) break;
+            hlen += (size_t)r;
+            hdrBuf[hlen] = '\0';
+            char* endp = strstr((char*)hdrBuf, "\r\n\r\n");
+            if (endp) {
+                hdrEndPos = (size_t)(endp - (char*)hdrBuf) + 4;
+                break;
+            }
+        }
+        if (hdrEndPos == 0) {
+            if (tlsInited) {
+                mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+            }
+            close(fd);
+            if (outStage) *outStage = "http_headers";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "BAD HEADERS");
+            return -2005;
+        }
+
+        // Parse status code
+        int status = 0;
+        char* sp = strchr((char*)hdrBuf, ' ');
+        if (sp) status = atoi(sp + 1);
+
+        // Parse headers line by line
+        uint64_t contentLen = 0;
+        bool hasContentLen = false;
+        bool isChunked = false;
+        char location[1024] = "";
+
+        char* line = strstr((char*)hdrBuf, "\r\n");
+        while (line && (size_t)(line - (char*)hdrBuf) + 2 < hdrEndPos) {
+            line += 2;
+            char* next = strstr(line, "\r\n");
+            if (!next || next == line) break;
+            size_t llen = (size_t)(next - line);
+            if (llen > 15 && nexoraStrnicmp(line, "Content-Length:", 15) == 0) {
+                const char* v = line + 15;
+                while (*v == ' ' || *v == '\t') v++;
+                contentLen = strtoull(v, nullptr, 10);
+                hasContentLen = true;
+            } else if (llen > 18 && nexoraStrnicmp(line, "Transfer-Encoding:", 18) == 0) {
+                const char* v = line + 18;
+                if (strstr(v, "chunked") || strstr(v, "Chunked")) isChunked = true;
+            } else if (llen > 9 && nexoraStrnicmp(line, "Location:", 9) == 0) {
+                const char* v = line + 9;
+                while (*v == ' ' || *v == '\t') v++;
+                size_t vl = (size_t)(next - v);
+                if (vl >= sizeof(location)) vl = sizeof(location) - 1;
+                memcpy(location, v, vl);
+                location[vl] = '\0';
+            }
+            line = next;
+        }
+
+        // Follow HTTP redirects (301/302/303/307/308)
+        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && location[0] != '\0') {
+            if (tlsInited) {
+                mbedtls_ssl_close_notify(&ssl);
+                mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+            }
+            close(fd);
+            if (strncmp(location, "http://", 7) == 0 || strncmp(location, "https://", 8) == 0) {
+                snprintf(curUrl, sizeof(curUrl), "%s", location);
+            } else if (location[0] == '/') {
+                if ((isHttps && port == 443) || (!isHttps && port == 80)) {
+                    snprintf(curUrl, sizeof(curUrl), "%s://%s%s", isHttps ? "https" : "http", host, location);
+                } else {
+                    snprintf(curUrl, sizeof(curUrl), "%s://%s:%d%s", isHttps ? "https" : "http", host, port, location);
+                }
+            } else {
+                snprintf(curUrl, sizeof(curUrl), "%s://%s/%s", isHttps ? "https" : "http", host, location);
+            }
+            snprintf(g_dlStage, sizeof(g_dlStage), "REDIRECT %d", status);
+            continue;
+        }
+
+        if (status < 200 || status >= 300) {
+            if (tlsInited) {
+                mbedtls_ssl_close_notify(&ssl);
+                mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+            }
+            close(fd);
+            if (outStage) *outStage = "http_status";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "HTTP %d", status);
+            return -(status > 0 ? status : 2006);
+        }
+
+        g_dlTotal = hasContentLen ? contentLen : 0;
+        int outFd = open(partPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (outFd < 0) {
+            if (tlsInited) {
+                mbedtls_ssl_close_notify(&ssl);
+                mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+                mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+            }
+            close(fd);
+            if (outStage) *outStage = "open_dest";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "FILE OPEN ERR");
+            return -1004;
+        }
+
+        snprintf(g_dlStage, sizeof(g_dlStage), "DOWNLOADING");
+        size_t wpos = 0;
+        uint64_t total = 0;
+        bool writeOk = true;
+        int readErr = 0;
+
+        // Initial body bytes already read alongside headers
+        const uint8_t* initBody = hdrBuf + hdrEndPos;
+        size_t initLen = hlen - hdrEndPos;
+
+        if (!isChunked) {
+            if (initLen > 0) {
+                if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, sizeof(dlWriteBuf), initBody, initLen)) writeOk = false;
+                else { total += initLen; g_dlBytes = total; }
+            }
+            while (writeOk && (!hasContentLen || total < contentLen)) {
+                size_t want = sizeof(rxBuf);
+                if (hasContentLen && (contentLen - total) < want) want = (size_t)(contentLen - total);
+                int r = nexoraStreamRead(fd, isHttps, &ssl, rxBuf, want);
+                if (r < 0) { readErr = r; break; }
+                if (r == 0) break;
+                if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, sizeof(dlWriteBuf), rxBuf, (size_t)r)) { writeOk = false; break; }
+                total += (uint64_t)r;
+                g_dlBytes = total;
+            }
+        } else {
+            // Simple chunked transfer-encoding decoder
+            size_t avail = initLen;
+            if (avail > sizeof(rxBuf)) avail = sizeof(rxBuf);
+            if (avail > 0) memcpy(rxBuf, initBody, avail);
+            size_t pos = 0;
+            auto refill = [&]() -> int {
+                if (pos > 0 && pos < avail) {
+                    memmove(rxBuf, rxBuf + pos, avail - pos);
+                    avail -= pos;
+                    pos = 0;
+                } else if (pos >= avail) {
+                    avail = 0; pos = 0;
+                }
+                if (avail >= sizeof(rxBuf) - 1) return 1;
+                int r = nexoraStreamRead(fd, isHttps, &ssl, rxBuf + avail, sizeof(rxBuf) - 1 - avail);
+                if (r > 0) { avail += (size_t)r; return r; }
+                return r;
+            };
+            while (writeOk) {
+                char szLine[64];
+                size_t slen = 0;
+                bool gotNl = false;
+                while (!gotNl && slen < sizeof(szLine) - 1) {
+                    if (pos >= avail) {
+                        int rr = refill();
+                        if (rr <= 0) { readErr = rr; goto chunk_done; }
+                    }
+                    char c = (char)rxBuf[pos++];
+                    if (c == '\n') { gotNl = true; break; }
+                    if (c != '\r') szLine[slen++] = c;
+                }
+                szLine[slen] = '\0';
+                char* semi = strchr(szLine, ';');
+                if (semi) *semi = '\0';
+                uint64_t chunkSz = strtoull(szLine, nullptr, 16);
+                if (chunkSz == 0) break;
+                uint64_t rem = chunkSz;
+                while (rem > 0 && writeOk) {
+                    if (pos >= avail) {
+                        int rr = refill();
+                        if (rr <= 0) { readErr = rr; goto chunk_done; }
+                    }
+                    size_t take = (avail - pos < rem) ? (avail - pos) : (size_t)rem;
+                    if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, sizeof(dlWriteBuf), rxBuf + pos, take)) { writeOk = false; break; }
+                    pos += take;
+                    rem -= take;
+                    total += take;
+                    g_dlBytes = total;
+                }
+                // Consume trailing CRLF after chunk payload
+                for (int skip = 0; skip < 2; skip++) {
+                    if (pos >= avail) {
+                        int rr = refill();
+                        if (rr <= 0) goto chunk_done;
+                    }
+                    pos++;
+                }
+            }
+chunk_done:;
+        }
+
+        if (writeOk) writeOk = nexoraFlushWrite(outFd, dlWriteBuf, &wpos);
+        fsync(outFd);
+        close(outFd);
+
+        if (tlsInited) {
+            mbedtls_ssl_close_notify(&ssl);
+            mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
+            mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
+        }
+        close(fd);
+
+        bool incomplete = (hasContentLen && total < contentLen);
+        if (!writeOk || readErr < 0 || incomplete || total == 0) {
+            unlink(partPath);
+            if (outStage) *outStage = !writeOk ? "disk_write" : (readErr < 0 ? "stream_read" : (incomplete ? "incomplete" : "empty_file"));
+            g_dlActive = false;
+            snprintf(g_dlStage, sizeof(g_dlStage), incomplete ? "INCOMPLETE" : (readErr < 0 ? "READ ERR" : "WRITE ERR"));
+            return readErr < 0 ? readErr : -2007;
+        }
+
+        unlink(destPath);
+        if (rename(partPath, destPath) != 0) {
+            if (outStage) *outStage = "rename";
+            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "RENAME ERR");
+            return -2008;
+        }
+
+        if (outBytes) *outBytes = total;
+        g_dlActive = false;
+        snprintf(g_dlStage, sizeof(g_dlStage), "DONE");
+        return 0;
+    }
+
+    if (outStage) *outStage = "too_many_redirects";
+    g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "MAX REDIR");
+    return -2009;
 }
 
 static void appendSaveJsonDir(const char* dirPath, const char* loc, char* out, size_t outSz, size_t* pos, bool* first) {
