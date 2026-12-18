@@ -17,7 +17,18 @@
 #include <netdb.h>
 #include <pthread.h>
 #include <sys/select.h>
-#include <atomic>
+// Header-free atomic wrapper (avoids OpenOrbis <atomic> -> missing nanosleep error)
+template<typename T>
+struct NexoraAtomic {
+    volatile T val;
+    constexpr NexoraAtomic(T init = T{}) : val(init) {}
+    inline T load() const { return __atomic_load_n(&val, __ATOMIC_SEQ_CST); }
+    inline void store(T v) { __atomic_store_n(&val, v, __ATOMIC_SEQ_CST); }
+    inline T exchange(T v) { return __atomic_exchange_n(&val, v, __ATOMIC_SEQ_CST); }
+    inline T fetch_add(T v) { return __atomic_fetch_add(&val, v, __ATOMIC_SEQ_CST); }
+    inline T fetch_sub(T v) { return __atomic_fetch_sub(&val, v, __ATOMIC_SEQ_CST); }
+    inline T operator=(T v) { store(v); return v; }
+};
 #include <stdarg.h>
 #include "mbedtls/ssl.h"
 #include "mbedtls/entropy.h"
@@ -173,9 +184,9 @@ static pthread_mutex_t g_toastMutex = PTHREAD_MUTEX_INITIALIZER;
 // Embedded Web Control Panel (http://<PS4_IP>:8080)
 static const int WEB_PORT = 8080;
 static int g_webListenFd = -1;
-static std::atomic<bool> g_webRunning(false);
-static std::atomic<bool> g_webStopReq(false);
-static std::atomic<int> g_webClientCount(0);
+static NexoraAtomic<bool> g_webRunning(false);
+static NexoraAtomic<bool> g_webStopReq(false);
+static NexoraAtomic<int> g_webClientCount(0);
 static pthread_t g_webThread;
 static bool g_webThreadStarted = false;
 static char g_ps4IpStr[32] = "0.0.0.0";
@@ -183,9 +194,9 @@ static char g_webLastEvent[96] = "READY";
 static const char* WEB_UPLOAD_DIR = "/data/NEXORA/uploads";
 
 // Live upload progress state (thread-safe atomics)
-static std::atomic<bool> g_uploadActive(false);
-static std::atomic<uint64_t> g_uploadBytes(0);
-static std::atomic<uint64_t> g_uploadTotal(0);
+static NexoraAtomic<bool> g_uploadActive(false);
+static NexoraAtomic<uint64_t> g_uploadBytes(0);
+static NexoraAtomic<uint64_t> g_uploadTotal(0);
 static char g_uploadName[160] = "";
 
 static void setWebLastEvent(const char* fmt, ...) {
@@ -266,7 +277,7 @@ static uint32_t g_toastExpireMs = 0;
 static uint32_t g_toastDurationMs = 4500;
 static bool g_toastPending = false;
 static bool g_toastIsError = false;
-static std::atomic<bool> g_running(true);
+static NexoraAtomic<bool> g_running(true);
 
 // ---------------------------------------------------------------------------
 // Minimal 5x7 bitmap font
@@ -1795,15 +1806,17 @@ static int nexoraAllowSslCb(int libsslId, unsigned int verifyErr, void* const ss
 }
 
 // Live download progress state (polled by Web Panel /api/status and PS4 UI)
-static std::atomic<bool> g_dlActive(false);
-static std::atomic<bool> g_dlThreadBusy(false);
-static std::atomic<uint64_t> g_dlBytes(0);
-static std::atomic<uint64_t> g_dlTotal(0);
+static NexoraAtomic<bool> g_dlActive(false);
+static NexoraAtomic<bool> g_dlThreadBusy(false);
+static NexoraAtomic<uint64_t> g_dlBytes(0);
+static NexoraAtomic<uint64_t> g_dlTotal(0);
 static char g_dlName[160] = "";
 static char g_dlStage[96] = "IDLE";
-static std::atomic<double> g_dlSpeedMBps(0.0);
-static std::atomic<int> g_dlEtaSec(0);
-static std::atomic<bool> g_dlResumed(false);
+static NexoraAtomic<uint64_t> g_dlSpeedBits(0);
+static inline void setDlSpeed(double mbps) { uint64_t b = 0; memcpy(&b, &mbps, sizeof(b)); g_dlSpeedBits.store(b); }
+static inline double getDlSpeed() { uint64_t b = g_dlSpeedBits.load(); double d = 0.0; memcpy(&d, &b, sizeof(d)); return d; }
+static NexoraAtomic<int> g_dlEtaSec(0);
+static NexoraAtomic<bool> g_dlResumed(false);
 static const int MAX_DL_QUEUE = 16;
 static char g_dlQueue[MAX_DL_QUEUE][1024];
 static int g_dlQueueCount = 0;
@@ -2382,7 +2395,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
 
         setDlStage( resuming ? "RESUMING" : "DOWNLOADING");
         struct timeval dlStartTv; gettimeofday(&dlStartTv, nullptr);
-        g_dlSpeedMBps = 0.0; g_dlEtaSec = 0;
+        setDlSpeed(0.0); g_dlEtaSec = 0;
         size_t wpos = 0;
         uint64_t total = 0;
         bool writeOk = true;
@@ -2409,8 +2422,8 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
                 struct timeval nowTv; gettimeofday(&nowTv, nullptr);
                 double elapsed = (double)(nowTv.tv_sec - dlStartTv.tv_sec) + (double)(nowTv.tv_usec - dlStartTv.tv_usec) / 1000000.0;
                 if (elapsed > 0.25) {
-                    g_dlSpeedMBps = ((double)total / 1048576.0) / elapsed;
-                    if (g_dlTotal > g_dlBytes && g_dlSpeedMBps > 0.01) g_dlEtaSec = (int)(((double)(g_dlTotal - g_dlBytes) / 1048576.0) / g_dlSpeedMBps);
+                    setDlSpeed(((double)total / 1048576.0) / elapsed);
+                    if (g_dlTotal > g_dlBytes && getDlSpeed() > 0.01) g_dlEtaSec = (int)(((double)(g_dlTotal - g_dlBytes) / 1048576.0) / getDlSpeed());
                 }
             }
         } else {
@@ -2794,7 +2807,7 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
             if (wrPos >= WR_CAP && !flushBuf()) break;
         } else if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
             if (++zeroRetries > 120) break;
-            usleep(2000);
+            sceKernelUsleep(2000);
         } else {
             break;
         }
@@ -3042,7 +3055,7 @@ static void handleWebClient(int cfd) {
             g_gameCount, g_ps4IpStr, lastEv,
             g_dlActive.load() ? "true" : "false",
             (unsigned long long)g_dlBytes.load(), (unsigned long long)g_dlTotal.load(),
-            dlSt, dlNm, g_dlSpeedMBps.load(), g_dlEtaSec.load(),
+            dlSt, dlNm, getDlSpeed(), g_dlEtaSec.load(),
             g_dlResumed.load() ? "true" : "false", qCnt,
             g_uploadActive.load() ? "true" : "false",
             (unsigned long long)g_uploadBytes.load(), (unsigned long long)g_uploadTotal.load(), upNm);
@@ -3281,8 +3294,8 @@ static void handleWebClient(int cfd) {
             "<button data-t=75 onclick=setFan(75)>75&deg;C</button>"
             "<button data-t=79 class=g onclick=setFan(79)>79&deg;C</button></div></div>"
 
-            "<div class=card><h2>System Tools &amp; Queue (v01.04)</h2><div class=row><button onclick=addQ()>+ QUEUE URL</button><button class=g onclick=runQ()>RUN QUEUE (<span id=qc>0</span>)</button><button onclick=clearQ()>CLEAR Q</button></div><div class=row style=margin-top:8px><button onclick=cleanTemp()>CLEAN .PART</button><button onclick=checkOta()>CHECK UPDATE</button><button onclick=loadFiles()>FILES (PKGS)</button></div><div id=filesBox class=meta style=margin-top:8px></div></div>
-            <div class=card><h2>PKG Installer (/data &amp; /mnt/usb0)</h2>"
+            "<div class=card><h2>System Tools &amp; Queue (v01.04)</h2><div class=row><button onclick=addQ()>+ QUEUE URL</button><button class=g onclick=runQ()>RUN QUEUE (<span id=qc>0</span>)</button><button onclick=clearQ()>CLEAR Q</button></div><div class=row style=margin-top:8px><button onclick=cleanTemp()>CLEAN .PART</button><button onclick=checkOta()>CHECK UPDATE</button><button onclick=loadFiles()>FILES (PKGS)</button></div><div id=filesBox class=meta style=margin-top:8px></div></div>"
+            "<div class=card><h2>PKG Installer (/data &amp; /mnt/usb0)</h2>"
             "<button style=width:100%;margin-bottom:6px onclick=loadPkgs()>REFRESH PKG LIST</button>"
             "<div id=pkgs class=meta>Loading...</div></div>"
 
@@ -3634,7 +3647,7 @@ static void renderHeader(const char* subtitle) {
     drawText(statBuf, 1340, 44, 3, 200, 225, 248);
     if (g_dlActive.load()) {
         uint64_t b = g_dlBytes.load(), tot = g_dlTotal.load();
-        double sp = g_dlSpeedMBps.load();
+        double sp = getDlSpeed();
         char act[64];
         if (tot > 0) snprintf(act, sizeof(act), "DL %d%% %.1fMB/S", (int)((b * 100ULL) / tot), sp);
         else snprintf(act, sizeof(act), "DL %.1fMB", (double)b / 1048576.0);
