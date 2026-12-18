@@ -1749,7 +1749,7 @@ static bool getQueryParam(const char* query, const char* key, char* out, size_t 
             const char* amp = strchr(val, '&');
             size_t len = amp ? (size_t)(amp - val) : strlen(val);
             if (len >= outSz) len = outSz - 1;
-            char raw[512];
+            char raw[3072];
             if (len >= sizeof(raw)) len = sizeof(raw) - 1;
             memcpy(raw, val, len);
             raw[len] = '\0';
@@ -3029,10 +3029,10 @@ static void handleWebClient(int cfd) {
         if (hdrEnd) break;
     }
     if (n <= 0) { close(cfd); return; }
-    char method[12] = "", fullUrl[512] = "";
-    sscanf(req, "%11s %511s", method, fullUrl);
+    char method[12] = "", fullUrl[4096] = "";
+    sscanf(req, "%11s %4095s", method, fullUrl);
 
-    char path[256] = "", query[256] = "";
+    char path[256] = "", query[3072] = "";
     const char* qmark = strchr(fullUrl, '?');
     if (qmark) {
         size_t plen = (size_t)(qmark - fullUrl);
@@ -3053,41 +3053,65 @@ static void handleWebClient(int cfd) {
         const char* bodyStart = hdrEnd ? (hdrEnd + 4) : nullptr;
         handleWebUpload(cfd, req, n, bodyStart, fname, tdir[0] ? tdir : nullptr);
     } else if (strcmp(path, "/api/dpi") == 0) {
-        // Exact DirectPackageInstaller method: forward direct URL to PS4 Remote PKG Installer (127.0.0.1:12800)
-        char url[512] = "";
+        // Forward a direct PKG URL to Remote Package Installer running on this PS4.
+        char url[2048] = "";
         getQueryParam(query, "url", url, sizeof(url));
-        int sfd = socket(AF_INET, SOCK_STREAM, 0);
-        if (sfd < 0 || !url[0]) {
-            if (sfd >= 0) close(sfd);
-            const char* err = "{\"ok\":false,\"error\":\"invalid url or socket\"}";
+        bool validUrl = (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0);
+        // JSON string escaping is deliberately strict: reject control chars and quotes.
+        for (const unsigned char* p = (const unsigned char*)url; validUrl && *p; ++p) {
+            if (*p < 0x20 || *p == '"' || *p == '\\') validUrl = false;
+        }
+        if (!validUrl) {
+            const char* err = "{\"ok\":false,\"error\":\"Enter a valid direct HTTP/HTTPS PKG URL (max 2047 characters)\"}";
             sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
         } else {
-            struct sockaddr_in rpiAddr;
-            memset(&rpiAddr, 0, sizeof(rpiAddr));
-            rpiAddr.sin_family = AF_INET;
-            rpiAddr.sin_port = htons(12800);
-            rpiAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            if (nexoraConnectWithTimeout(sfd, (struct sockaddr*)&rpiAddr, sizeof(rpiAddr), 3) != 0) {
-                close(sfd);
-                const char* err = "{\"ok\":false,\"error\":\"Port 12800 closed: Remote PKG Installer is not running. Use UPLOAD or a direct http:// link in NEXORA.\"}";
-                sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
+            int sfd = socket(AF_INET, SOCK_STREAM, 0);
+            if (sfd < 0) {
+                const char* err = "{\"ok\":false,\"error\":\"Could not create connection socket\"}";
+                sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
             } else {
-                char body[640], reqPkt[900];
-                int bl = snprintf(body, sizeof(body), "{\"type\":\"direct\",\"packages\":[\"%s\"]}", url);
-                int rl = snprintf(reqPkt, sizeof(reqPkt),
-                    "POST /api/install HTTP/1.1\r\nHost: 127.0.0.1:12800\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-                    bl, body);
-                sendAll(sfd, reqPkt, (size_t)rl);
-                char rpiResp[1024]; memset(rpiResp, 0, sizeof(rpiResp));
-                ssize_t rn = recv(sfd, rpiResp, sizeof(rpiResp) - 1, 0);
-                close(sfd);
-                const char* rBody = (rn > 0) ? strstr(rpiResp, "\r\n\r\n") : nullptr;
-                const char* outBody = rBody ? (rBody + 4) : "{\"ok\":true,\"sent\":true}";
-                sendHttpResponse(cfd, "200 OK", "application/json", outBody, strlen(outBody));
+                struct sockaddr_in rpiAddr;
+                memset(&rpiAddr, 0, sizeof(rpiAddr));
+                rpiAddr.sin_family = AF_INET;
+                rpiAddr.sin_port = htons(12800);
+                rpiAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (nexoraConnectWithTimeout(sfd, (struct sockaddr*)&rpiAddr, sizeof(rpiAddr), 4) != 0) {
+                    close(sfd);
+                    const char* err = "{\"ok\":false,\"error\":\"Remote Package Installer is not listening on PS4 port 12800. Start it on the PS4 first.\"}";
+                    sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
+                } else {
+                    char body[2300], reqPkt[2800];
+                    int bl = snprintf(body, sizeof(body), "{\"type\":\"direct\",\"packages\":[\"%s\"]}", url);
+                    int rl = snprintf(reqPkt, sizeof(reqPkt),
+                        "POST /api/install HTTP/1.1\r\nHost: 127.0.0.1:12800\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bl, body);
+                    bool sent = (bl > 0 && (size_t)bl < sizeof(body) && rl > 0 && (size_t)rl < sizeof(reqPkt));
+                    if (sent) sendAll(sfd, reqPkt, (size_t)rl);
+                    char rpiResp[2048]; memset(rpiResp, 0, sizeof(rpiResp));
+                    ssize_t rn = sent ? recv(sfd, rpiResp, sizeof(rpiResp) - 1, 0) : -1;
+                    close(sfd);
+                    if (rn <= 0) {
+                        const char* err = "{\"ok\":false,\"error\":\"No response from Remote Package Installer\"}";
+                        sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
+                    } else {
+                        rpiResp[rn] = '\0';
+                        const char* sep = strstr(rpiResp, "\r\n\r\n");
+                        const char* bodyOut = sep ? sep + 4 : rpiResp;
+                        int statusCode = 0;
+                        const char* firstSpace = strchr(rpiResp, ' ');
+                        if (firstSpace) statusCode = atoi(firstSpace + 1);
+                        if (statusCode >= 200 && statusCode < 300) {
+                            sendHttpResponse(cfd, "200 OK", "application/json", bodyOut, strlen(bodyOut));
+                            setWebLastEvent("RPI DIRECT URL SENT");
+                        } else {
+                            const char* err = "{\"ok\":false,\"error\":\"Remote Package Installer rejected the request\"}";
+                            sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
+                        }
+                    }
+                }
             }
         }
     } else if (strcmp(path, "/api/download") == 0) {
-        char url[512] = "", fname[192] = "";
+        char url[2048] = "", fname[192] = "";
         getQueryParam(query, "url", url, sizeof(url));
         getQueryParam(query, "name", fname, sizeof(fname));
         if (!fname[0]) {
@@ -3610,7 +3634,7 @@ static void handleWebClient(int cfd) {
 
             "<div class=card><h2>Direct PKG URL Download</h2>"
             "<input type=url id=u placeholder=\"https://example.com/homebrew.pkg\">"
-            "<div class=btns><button class=g onclick=dl()>DOWNLOAD &amp; INSTALL</button><button onclick=dpi()>DPI / RPI (12800)</button></div>"
+            "<div class=btns><button class=g onclick=dpi()>INSTALL DIRECTLY ON PS4 (RPI)</button><button onclick=dl()>DOWNLOAD TO PS4 STORAGE</button></div>"
             "<div class=barWrap><div class=bar id=b_dl></div></div>"
             "<div class=barText><span id=t_dl_stage>Idle</span><span id=t_dl_pct>0%</span></div></div>"
 
@@ -3688,7 +3712,7 @@ static void handleWebClient(int cfd) {
             "document.getElementById('t_dl_pct').textContent=d.dl_total>0?pct.toFixed(0)+'%':'...';}"
             "}catch(e){}}"
             "async function setFan(t){const d=await (await fetch('/api/fan?temp='+t)).json();toast(d.ok?'Fan threshold set to '+d.fan+' C':'Fan error: '+d.ret,!d.ok);stat();}"
-            "async function dpi(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}toast('Sending URL to PS4 DPI/RPI (12800)...');try{const d=await (await fetch('/api/dpi?url='+encodeURIComponent(u))).json();toast(d.error?d.error:'Sent! Check PS4 Notifications',!!d.error);}catch(e){toast('DPI error: '+e.message,true);}}"
+            "async function dpi(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}toast('Sending direct PKG URL to PS4 Remote Package Installer...');try{const d=await (await fetch('/api/dpi?url='+encodeURIComponent(u))).json();toast(d.error?d.error:'Request accepted by Remote Package Installer. Check PS4 Notifications.',!!d.error);}catch(e){toast('DPI error: '+e.message,true);}}"
             "async function dl(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}"
             "document.getElementById('b_dl').style.width='10%';document.getElementById('t_dl_stage').textContent='Connecting...';toast('Downloading directly to PS4...');"
             "try{const d=await (await fetch('/api/download?url='+encodeURIComponent(u))).json();"
