@@ -15,6 +15,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <pthread.h>
+#include <sys/select.h>
+#include <atomic>
+#include <stdarg.h>
 #include "mbedtls/ssl.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
@@ -162,13 +166,46 @@ static const int FAN_PRESETS[5] = {60, 65, 70, 75, 79};
 static bool g_langAr = false;          // Auto-detected from PS4 system language (21 = Arabic)
 static int g_langUserOverride = -1;    // -1 = auto, 0 = EN, 1 = AR
 
+// Thread-safety primitives (keeps SDL2 UI loop 100% non-blocking)
+static pthread_mutex_t g_stateMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_toastMutex = PTHREAD_MUTEX_INITIALIZER;
+
 // Embedded Web Control Panel (http://<PS4_IP>:8080)
 static const int WEB_PORT = 8080;
 static int g_webListenFd = -1;
-static bool g_webRunning = false;
+static std::atomic<bool> g_webRunning(false);
+static std::atomic<bool> g_webStopReq(false);
+static std::atomic<int> g_webClientCount(0);
+static pthread_t g_webThread;
+static bool g_webThreadStarted = false;
 static char g_ps4IpStr[32] = "0.0.0.0";
 static char g_webLastEvent[96] = "READY";
 static const char* WEB_UPLOAD_DIR = "/data/NEXORA/uploads";
+
+// Live upload progress state (thread-safe atomics)
+static std::atomic<bool> g_uploadActive(false);
+static std::atomic<uint64_t> g_uploadBytes(0);
+static std::atomic<uint64_t> g_uploadTotal(0);
+static char g_uploadName[160] = "";
+
+static void setWebLastEvent(const char* fmt, ...) {
+    char tmp[96];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    pthread_mutex_lock(&g_stateMutex);
+    snprintf(g_webLastEvent, sizeof(g_webLastEvent), "%s", tmp);
+    pthread_mutex_unlock(&g_stateMutex);
+}
+
+struct NexoraBufGuard {
+    uint8_t* ptr;
+    explicit NexoraBufGuard(size_t n) : ptr((uint8_t*)malloc(n)) {}
+    ~NexoraBufGuard() { if (ptr) free(ptr); }
+    NexoraBufGuard(const NexoraBufGuard&) = delete;
+    NexoraBufGuard& operator=(const NexoraBufGuard&) = delete;
+};
 
 // System info cache
 static int g_cpuTempC = -1, g_socTempC = -1;
@@ -223,11 +260,13 @@ static char g_iconStatus[32] = "NO ICON";
 static SDL_Texture* g_picTex = nullptr;
 static char g_picTexTitleId[16] = "";
 
-// Toast notification
+// Toast notification (thread-safe: worker threads never call SDL_GetTicks)
 static char g_toastText[220] = "";
 static uint32_t g_toastExpireMs = 0;
+static uint32_t g_toastDurationMs = 4500;
+static bool g_toastPending = false;
 static bool g_toastIsError = false;
-static bool g_running = true;
+static std::atomic<bool> g_running(true);
 
 // ---------------------------------------------------------------------------
 // Minimal 5x7 bitmap font
@@ -443,9 +482,12 @@ static void drawTextClipped(const char* text, int x, int y, int scale, int maxCh
 }
 
 static void setToast(const char* msg, bool isError, uint32_t durationMs = 4500) {
+    pthread_mutex_lock(&g_toastMutex);
     snprintf(g_toastText, sizeof(g_toastText), "%s", msg ? msg : "");
     g_toastIsError = isError;
-    g_toastExpireMs = SDL_GetTicks() + durationMs;
+    g_toastDurationMs = durationMs;
+    g_toastPending = true;
+    pthread_mutex_unlock(&g_toastMutex);
 }
 
 static const Theme& T() { return THEMES[g_themeIdx & 3]; }
@@ -1514,15 +1556,15 @@ static int installPkgFile(const char* pkgPath) {
     if (ret == 0) {
         snprintf(msg, sizeof(msg), "INSTALL STARTED: CHECK PS4 NOTIFICATIONS");
         setToast(msg, false, 6000);
-        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "INSTALL OK: %s", pkgPath);
+        setWebLastEvent( "INSTALL OK: %s", pkgPath);
     } else if (initRet != 0) {
         snprintf(msg, sizeof(msg), "PKG FAIL 0X%08X (INIT 0X%08X)", (unsigned int)ret, (unsigned int)initRet);
         setToast(msg, true, 8000);
-        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "PKG FAIL 0X%08X (INIT 0X%08X)", (unsigned int)ret, (unsigned int)initRet);
+        setWebLastEvent( "PKG FAIL 0X%08X (INIT 0X%08X)", (unsigned int)ret, (unsigned int)initRet);
     } else {
         snprintf(msg, sizeof(msg), "PKG INSTALL FAILED: 0X%08X", (unsigned int)ret);
         setToast(msg, true, 8000);
-        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "PKG FAIL 0X%08X", (unsigned int)ret);
+        setWebLastEvent( "PKG FAIL 0X%08X", (unsigned int)ret);
     }
     return ret;
 }
@@ -1592,13 +1634,19 @@ static void refreshPs4IpAddress() {
     }
 }
 
+static void* webServerThreadFunc(void* arg);
+
 static void stopWebServer() {
-    if (g_webListenFd >= 0) {
-        close(g_webListenFd);
-        g_webListenFd = -1;
+    g_webStopReq.store(true);
+    int lfd = g_webListenFd;
+    g_webListenFd = -1;
+    if (lfd >= 0) close(lfd);
+    if (g_webThreadStarted) {
+        pthread_join(g_webThread, nullptr);
+        g_webThreadStarted = false;
     }
-    g_webRunning = false;
-    snprintf(g_webLastEvent, sizeof(g_webLastEvent), "STOPPED");
+    g_webRunning.store(false);
+    setWebLastEvent("STOPPED");
 }
 
 static bool startWebServer() {
@@ -1608,7 +1656,7 @@ static bool startWebServer() {
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "SOCKET ERR %d", errno);
+        setWebLastEvent("SOCKET ERR %d", errno);
         return false;
     }
     int opt = 1;
@@ -1621,21 +1669,28 @@ static bool startWebServer() {
     addr.sin_port = htons((uint16_t)WEB_PORT);
 
     if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "BIND ERR %d", errno);
+        setWebLastEvent("BIND ERR %d", errno);
         close(fd);
         return false;
     }
-    if (listen(fd, 4) < 0) {
-        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "LISTEN ERR %d", errno);
+    if (listen(fd, 8) < 0) {
+        setWebLastEvent("LISTEN ERR %d", errno);
         close(fd);
         return false;
     }
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
     g_webListenFd = fd;
-    g_webRunning = true;
-    snprintf(g_webLastEvent, sizeof(g_webLastEvent), "RUNNING");
+    g_webStopReq.store(false);
+    g_webRunning.store(true);
+    if (pthread_create(&g_webThread, nullptr, webServerThreadFunc, nullptr) != 0) {
+        close(fd);
+        g_webListenFd = -1;
+        g_webRunning.store(false);
+        setWebLastEvent("THREAD ERR");
+        return false;
+    }
+    g_webThreadStarted = true;
+    setWebLastEvent("RUNNING");
     return true;
 }
 
@@ -1739,18 +1794,58 @@ static int nexoraAllowSslCb(int libsslId, unsigned int verifyErr, void* const ss
     return 0; // Allow modern HTTPS certs whose root CA is missing on older PS4 firmwares
 }
 
-// Live download progress state (polled by Web Panel /api/status)
-static bool g_dlActive = false;
-static uint64_t g_dlBytes = 0;
-static uint64_t g_dlTotal = 0;
+// Live download progress state (polled by Web Panel /api/status and PS4 UI)
+static std::atomic<bool> g_dlActive(false);
+static std::atomic<bool> g_dlThreadBusy(false);
+static std::atomic<uint64_t> g_dlBytes(0);
+static std::atomic<uint64_t> g_dlTotal(0);
 static char g_dlName[160] = "";
 static char g_dlStage[96] = "IDLE";
-static double g_dlSpeedMBps = 0.0;
-static int g_dlEtaSec = 0;
-static bool g_dlResumed = false;
+static std::atomic<double> g_dlSpeedMBps(0.0);
+static std::atomic<int> g_dlEtaSec(0);
+static std::atomic<bool> g_dlResumed(false);
 static const int MAX_DL_QUEUE = 16;
 static char g_dlQueue[MAX_DL_QUEUE][1024];
 static int g_dlQueueCount = 0;
+
+static void setDlStage(const char* fmt, ...) {
+    char tmp[96];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    pthread_mutex_lock(&g_stateMutex);
+    snprintf(g_dlStage, sizeof(g_dlStage), "%s", tmp);
+    pthread_mutex_unlock(&g_stateMutex);
+}
+
+static int nexoraConnectWithTimeout(int fd, const struct sockaddr* addr, socklen_t addrlen, int timeoutSec) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, addr, addrlen);
+    if (rc < 0 && errno == EINPROGRESS) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        struct timeval tv;
+        tv.tv_sec = timeoutSec;
+        tv.tv_usec = 0;
+        rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
+        if (rc > 0) {
+            int soErr = 0;
+            socklen_t soLen = sizeof(soErr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                rc = 0;
+            } else {
+                rc = -1;
+            }
+        } else {
+            rc = -1;
+        }
+    }
+    if (flags >= 0) fcntl(fd, F_SETFL, flags);
+    return rc;
+}
 
 // Hardware entropy callback required by MBEDTLS_ENTROPY_HARDWARE_ALT on OpenOrbis PS4
 extern "C" int mbedtls_hardware_poll(void* data, unsigned char* output, size_t len, size_t* olen) {
@@ -1974,8 +2069,10 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
     g_dlBytes = 0;
     g_dlTotal = 0;
     const char* sl = strrchr(destPath, '/');
+    pthread_mutex_lock(&g_stateMutex);
     snprintf(g_dlName, sizeof(g_dlName), "%s", sl ? (sl + 1) : destPath);
-    snprintf(g_dlStage, sizeof(g_dlStage), "INIT MBEDTLS");
+    pthread_mutex_unlock(&g_stateMutex);
+    setDlStage( "INIT MBEDTLS");
 
     ensureNetInitialized();
 
@@ -1985,9 +2082,17 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
     char partPath[600];
     snprintf(partPath, sizeof(partPath), "%s.part", destPath);
 
-    static uint8_t dlWriteBuf[1024 * 1024]; // 1 MB write coalescing buffer
-    static uint8_t hdrBuf[32768];
-    static uint8_t rxBuf[32768];
+    NexoraBufGuard dlWriteGuard(1024 * 1024); // 1 MB write coalescing buffer (per-call heap)
+    NexoraBufGuard hdrGuard(32768);
+    NexoraBufGuard rxGuard(32768);
+    if (!dlWriteGuard.ptr || !hdrGuard.ptr || !rxGuard.ptr) {
+        if (outStage) *outStage = "oom";
+        g_dlActive.store(false); setDlStage("OOM");
+        return -1005;
+    }
+    uint8_t* dlWriteBuf = dlWriteGuard.ptr;
+    uint8_t* hdrBuf = hdrGuard.ptr;
+    uint8_t* rxBuf = rxGuard.ptr;
 
     const int maxRedirects = 8;
     for (int hop = 0; hop <= maxRedirects; hop++) {
@@ -1997,34 +2102,37 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         char path[1024] = "/";
         if (!nexoraParseUrl(curUrl, &isHttps, host, sizeof(host), &port, path, sizeof(path))) {
             if (outStage) *outStage = "url_parse";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "BAD URL");
+            g_dlActive = false; setDlStage( "BAD URL");
             return -1001;
         }
 
-        snprintf(g_dlStage, sizeof(g_dlStage), "DNS RESOLVE");
+        setDlStage( "DNS RESOLVE");
         struct in_addr addr;
         memset(&addr, 0, sizeof(addr));
         if (nexoraResolveHost(host, &addr) != 0) {
             if (outStage) *outStage = "dns_resolve";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "DNS ERR");
+            g_dlActive = false; setDlStage( "DNS ERR");
             return -2001;
         }
 
-        snprintf(g_dlStage, sizeof(g_dlStage), "TCP CONNECT");
+        setDlStage( "TCP CONNECT");
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) {
             if (outStage) *outStage = "tcp_socket";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SOCK ERR");
+            g_dlActive = false; setDlStage( "SOCK ERR");
             return -2002;
         }
 
         int rcvBuf = 2 * 1024 * 1024;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
         struct timeval tv;
-        tv.tv_sec = 60;
+        tv.tv_sec = 30;
         tv.tv_usec = 0;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct timeval tvSend;
+        tvSend.tv_sec = 15;
+        tvSend.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tvSend, sizeof(tvSend));
 
         struct sockaddr_in sin;
         memset(&sin, 0, sizeof(sin));
@@ -2032,10 +2140,10 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         sin.sin_port = htons((uint16_t)port);
         sin.sin_addr = addr;
 
-        if (connect(fd, (struct sockaddr*)&sin, sizeof(sin)) != 0) {
+        if (nexoraConnectWithTimeout(fd, (struct sockaddr*)&sin, sizeof(sin), 8) != 0) {
             close(fd);
             if (outStage) *outStage = "tcp_connect";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "CONNECT ERR");
+            g_dlActive = false; setDlStage( "CONNECT ERR");
             return -2003;
         }
 
@@ -2046,7 +2154,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         bool tlsInited = false;
 
         if (isHttps) {
-            snprintf(g_dlStage, sizeof(g_dlStage), "TLS HANDSHAKE");
+            setDlStage( "TLS HANDSHAKE");
             mbedtls_entropy_init(&entropy);
             mbedtls_ctr_drbg_init(&drbg);
             mbedtls_ssl_init(&ssl);
@@ -2060,7 +2168,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
                 mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
                 close(fd);
                 if (outStage) *outStage = "tls_seed";
-                g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TLS SEED %d", mret);
+                g_dlActive = false; setDlStage( "TLS SEED %d", mret);
                 return mret;
             }
 
@@ -2070,7 +2178,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
                 mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
                 close(fd);
                 if (outStage) *outStage = "tls_config";
-                g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TLS CFG %d", mret);
+                g_dlActive = false; setDlStage( "TLS CFG %d", mret);
                 return mret;
             }
 
@@ -2084,7 +2192,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
                 mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
                 close(fd);
                 if (outStage) *outStage = "tls_setup";
-                g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TLS SETUP %d", mret);
+                g_dlActive = false; setDlStage( "TLS SETUP %d", mret);
                 return mret;
             }
 
@@ -2096,7 +2204,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
                     mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy);
                     close(fd);
                     if (outStage) *outStage = "tls_handshake";
-                    g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "TLS ERR %d", mret);
+                    g_dlActive = false; setDlStage( "TLS ERR %d", mret);
                     return mret;
                 }
             }
@@ -2142,16 +2250,16 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
             }
             close(fd);
             if (outStage) *outStage = "http_send";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "SEND ERR");
+            g_dlActive = false; setDlStage( "SEND ERR");
             return -2004;
         }
 
         // Read response headers
-        snprintf(g_dlStage, sizeof(g_dlStage), "READING HEADERS");
+        setDlStage( "READING HEADERS");
         size_t hlen = 0;
         size_t hdrEndPos = 0;
-        while (hlen < sizeof(hdrBuf) - 1) {
-            int r = nexoraStreamRead(fd, isHttps, &ssl, hdrBuf + hlen, sizeof(hdrBuf) - 1 - hlen);
+        while (hlen < 32768 - 1) {
+            int r = nexoraStreamRead(fd, isHttps, &ssl, hdrBuf + hlen, 32768 - 1 - hlen);
             if (r <= 0) break;
             hlen += (size_t)r;
             hdrBuf[hlen] = '\0';
@@ -2168,7 +2276,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
             }
             close(fd);
             if (outStage) *outStage = "http_headers";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "BAD HEADERS");
+            g_dlActive = false; setDlStage( "BAD HEADERS");
             return -2005;
         }
 
@@ -2227,8 +2335,19 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
             } else {
                 snprintf(curUrl, sizeof(curUrl), "%s://%s/%s", isHttps ? "https" : "http", host, location);
             }
-            snprintf(g_dlStage, sizeof(g_dlStage), "REDIRECT %d", status);
+            setDlStage( "REDIRECT %d", status);
             continue;
+        }
+
+        if (status == 416 && resumeOffset > 0) {
+            unlink(destPath);
+            if (rename(partPath, destPath) == 0) {
+                if (tlsInited) { mbedtls_ssl_close_notify(&ssl); mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy); }
+                close(fd);
+                if (outBytes) *outBytes = resumeOffset;
+                g_dlActive.store(false); g_dlBytes.store(resumeOffset); g_dlTotal.store(resumeOffset); setDlStage("DONE");
+                return 0;
+            }
         }
 
         if (status < 200 || status >= 300) {
@@ -2239,25 +2358,15 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
             }
             close(fd);
             if (outStage) *outStage = "http_status";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "HTTP %d", status);
+            g_dlActive.store(false); setDlStage("HTTP %d", status);
             return -(status > 0 ? status : 2006);
         }
 
         bool resuming = (status == 206 && resumeOffset > 0);
-        g_dlResumed = resuming;
+        g_dlResumed.store(resuming);
         uint64_t baseOffset = resuming ? resumeOffset : 0;
-        if (hasContentLen) g_dlTotal = resuming ? (baseOffset + contentLen) : contentLen;
-        else g_dlTotal = 0;
-        if (status == 416 && resumeOffset > 0) {
-            unlink(destPath);
-            if (rename(partPath, destPath) == 0) {
-                if (tlsInited) { mbedtls_ssl_close_notify(&ssl); mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy); }
-                close(fd);
-                if (outBytes) *outBytes = resumeOffset;
-                g_dlActive = false; g_dlBytes = resumeOffset; g_dlTotal = resumeOffset; snprintf(g_dlStage, sizeof(g_dlStage), "DONE");
-                return 0;
-            }
-        }
+        if (hasContentLen) g_dlTotal.store(resuming ? (baseOffset + contentLen) : contentLen);
+        else g_dlTotal.store(0);
         int outFd = resuming ? open(partPath, O_WRONLY | O_APPEND, 0666) : open(partPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (outFd < 0) {
             if (tlsInited) {
@@ -2267,11 +2376,11 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
             }
             close(fd);
             if (outStage) *outStage = "open_dest";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "FILE OPEN ERR");
+            g_dlActive = false; setDlStage( "FILE OPEN ERR");
             return -1004;
         }
 
-        snprintf(g_dlStage, sizeof(g_dlStage), resuming ? "RESUMING" : "DOWNLOADING");
+        setDlStage( resuming ? "RESUMING" : "DOWNLOADING");
         struct timeval dlStartTv; gettimeofday(&dlStartTv, nullptr);
         g_dlSpeedMBps = 0.0; g_dlEtaSec = 0;
         size_t wpos = 0;
@@ -2285,16 +2394,16 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
 
         if (!isChunked) {
             if (initLen > 0) {
-                if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, sizeof(dlWriteBuf), initBody, initLen)) writeOk = false;
-                else { total += initLen; g_dlBytes = total; }
+                if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, 1024 * 1024, initBody, initLen)) writeOk = false;
+                else { total += initLen; g_dlBytes.store(baseOffset + total); }
             }
             while (writeOk && (!hasContentLen || total < contentLen)) {
-                size_t want = sizeof(rxBuf);
+                size_t want = 32768;
                 if (hasContentLen && (contentLen - total) < want) want = (size_t)(contentLen - total);
                 int r = nexoraStreamRead(fd, isHttps, &ssl, rxBuf, want);
                 if (r < 0) { readErr = r; break; }
                 if (r == 0) break;
-                if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, sizeof(dlWriteBuf), rxBuf, (size_t)r)) { writeOk = false; break; }
+                if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, 1024 * 1024, rxBuf, (size_t)r)) { writeOk = false; break; }
                 total += (uint64_t)r;
                 g_dlBytes = baseOffset + total;
                 struct timeval nowTv; gettimeofday(&nowTv, nullptr);
@@ -2307,7 +2416,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
         } else {
             // Simple chunked transfer-encoding decoder
             size_t avail = initLen;
-            if (avail > sizeof(rxBuf)) avail = sizeof(rxBuf);
+            if (avail > 32768) avail = 32768;
             if (avail > 0) memcpy(rxBuf, initBody, avail);
             size_t pos = 0;
             auto refill = [&]() -> int {
@@ -2318,8 +2427,8 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
                 } else if (pos >= avail) {
                     avail = 0; pos = 0;
                 }
-                if (avail >= sizeof(rxBuf) - 1) return 1;
-                int r = nexoraStreamRead(fd, isHttps, &ssl, rxBuf + avail, sizeof(rxBuf) - 1 - avail);
+                if (avail >= 32768 - 1) return 1;
+                int r = nexoraStreamRead(fd, isHttps, &ssl, rxBuf + avail, 32768 - 1 - avail);
                 if (r > 0) { avail += (size_t)r; return r; }
                 return r;
             };
@@ -2348,7 +2457,7 @@ static int downloadUrlToFile(const char* url, const char* destPath, uint64_t* ou
                         if (rr <= 0) { readErr = rr; goto chunk_done; }
                     }
                     size_t take = (avail - pos < rem) ? (avail - pos) : (size_t)rem;
-                    if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, sizeof(dlWriteBuf), rxBuf + pos, take)) { writeOk = false; break; }
+                    if (!nexoraBufferedWrite(outFd, dlWriteBuf, &wpos, 1024 * 1024, rxBuf + pos, take)) { writeOk = false; break; }
                     pos += take;
                     rem -= take;
                     total += take;
@@ -2382,25 +2491,25 @@ chunk_done:;
             if (!incomplete && readErr >= 0) unlink(partPath); // Keep .part for Resume on network drop!
             if (outStage) *outStage = !writeOk ? "disk_write" : (readErr < 0 ? "stream_read" : (incomplete ? "incomplete" : "empty_file"));
             g_dlActive = false;
-            snprintf(g_dlStage, sizeof(g_dlStage), incomplete ? "INCOMPLETE" : (readErr < 0 ? "READ ERR" : "WRITE ERR"));
+            setDlStage( incomplete ? "INCOMPLETE" : (readErr < 0 ? "READ ERR" : "WRITE ERR"));
             return readErr < 0 ? readErr : -2007;
         }
 
         unlink(destPath);
         if (rename(partPath, destPath) != 0) {
             if (outStage) *outStage = "rename";
-            g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "RENAME ERR");
+            g_dlActive = false; setDlStage( "RENAME ERR");
             return -2008;
         }
 
         if (outBytes) *outBytes = baseOffset + total;
         g_dlActive = false; g_dlEtaSec = 0;
-        snprintf(g_dlStage, sizeof(g_dlStage), "DONE");
+        setDlStage( "DONE");
         return 0;
     }
 
     if (outStage) *outStage = "too_many_redirects";
-    g_dlActive = false; snprintf(g_dlStage, sizeof(g_dlStage), "MAX REDIR");
+    g_dlActive = false; setDlStage( "MAX REDIR");
     return -2009;
 }
 
@@ -2409,13 +2518,15 @@ static bool computeFileSha256(const char* path, char outHex[65], uint64_t* outSi
     if (!path || !outHex) return false;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
-    static uint8_t sbuf[256 * 1024];
+    NexoraBufGuard sbufGuard(256 * 1024);
+    if (!sbufGuard.ptr) { close(fd); return false; }
+    uint8_t* sbuf = sbufGuard.ptr;
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     mbedtls_sha256_starts_ret(&ctx, 0); // 0 = SHA-256
     uint64_t total = 0;
     ssize_t r;
-    while ((r = read(fd, sbuf, sizeof(sbuf))) > 0) {
+    while ((r = read(fd, sbuf, 256 * 1024)) > 0) {
         mbedtls_sha256_update_ret(&ctx, sbuf, (size_t)r);
         total += (uint64_t)r;
     }
@@ -2485,12 +2596,12 @@ static bool fetchOtaLatestTag(char* outTag, size_t tagSz) {
     if (nexoraResolveHost("api.github.com", &addr) != 0) return false;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
-    struct timeval tv; tv.tv_sec = 15; tv.tv_usec = 0;
+    struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_in sin; memset(&sin, 0, sizeof(sin));
     sin.sin_family = AF_INET; sin.sin_port = htons(443); sin.sin_addr = addr;
-    if (connect(fd, (struct sockaddr*)&sin, sizeof(sin)) != 0) { close(fd); return false; }
+    if (nexoraConnectWithTimeout(fd, (struct sockaddr*)&sin, sizeof(sin), 6) != 0) { close(fd); return false; }
 
     mbedtls_entropy_context entropy; mbedtls_ctr_drbg_context drbg;
     mbedtls_ssl_context ssl; mbedtls_ssl_config conf;
@@ -2514,10 +2625,14 @@ static bool fetchOtaLatestTag(char* outTag, size_t tagSz) {
     }
     const char* req = "GET /repos/alwlqywlqy09-cell/ps4-mod-news/releases/latest HTTP/1.1\r\nHost: api.github.com\r\nUser-Agent: NEXORA-PS4/1.04\r\nConnection: close\r\n\r\n";
     nexoraStreamWriteAll(fd, true, &ssl, (const uint8_t*)req, strlen(req));
-    static char resp[16384];
+    NexoraBufGuard respGuard(16384);
+    if (!respGuard.ptr) {
+        mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg); mbedtls_entropy_free(&entropy); close(fd); return false;
+    }
+    char* resp = (char*)respGuard.ptr;
     size_t pos = 0;
-    while (pos < sizeof(resp) - 1) {
-        int r = nexoraStreamRead(fd, true, &ssl, (uint8_t*)resp + pos, sizeof(resp) - 1 - pos);
+    while (pos < 16384 - 1) {
+        int r = nexoraStreamRead(fd, true, &ssl, (uint8_t*)resp + pos, 16384 - 1 - pos);
         if (r <= 0) break;
         pos += (size_t)r;
     }
@@ -2609,11 +2724,27 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
         return;
     }
 
-    // 1 MB RAM write coalescing buffer: cuts disk write syscalls ~50x for faster Wi-Fi transfers
-    static char wrBuf[1024 * 1024];
+    // 1 MB RAM write coalescing buffer (per-upload heap so multiple requests never collide)
+    const size_t WR_CAP = 1024 * 1024;
+    NexoraBufGuard wrGuard(WR_CAP);
+    if (!wrGuard.ptr) {
+        close(outFd);
+        unlink(partPath);
+        const char* err = "{\"ok\":false,\"error\":\"out of memory\"}";
+        sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
+        return;
+    }
+    char* wrBuf = (char*)wrGuard.ptr;
     size_t wrPos = 0;
     int64_t written = 0;
     int writeErr = 0;
+
+    g_uploadActive.store(true);
+    g_uploadBytes.store(0);
+    g_uploadTotal.store(contentLen > 0 ? (uint64_t)contentLen : 0);
+    pthread_mutex_lock(&g_stateMutex);
+    snprintf(g_uploadName, sizeof(g_uploadName), "%s", fname);
+    pthread_mutex_unlock(&g_stateMutex);
 
     auto flushBuf = [&]() -> bool {
         if (wrPos == 0) return true;
@@ -2631,22 +2762,23 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
         ssize_t already = hdrRead - (bodyStart - reqHdr);
         if (already > 0) {
             size_t copyN = (size_t)already;
-            if (copyN > sizeof(wrBuf)) {
+            if (copyN > WR_CAP) {
                 write(outFd, bodyStart, copyN);
             } else {
                 memcpy(wrBuf, bodyStart, copyN);
                 wrPos = copyN;
             }
             written += already;
+            g_uploadBytes.store((uint64_t)written);
         }
     }
 
     int zeroRetries = 0;
-    while (contentLen < 0 || written < contentLen) {
-        size_t space = sizeof(wrBuf) - wrPos;
+    while (!g_webStopReq.load() && (contentLen < 0 || written < contentLen)) {
+        size_t space = WR_CAP - wrPos;
         if (space == 0) {
             if (!flushBuf()) break;
-            space = sizeof(wrBuf);
+            space = WR_CAP;
         }
         if (contentLen >= 0) {
             int64_t remain = contentLen - written;
@@ -2657,16 +2789,18 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
         if (n > 0) {
             wrPos += (size_t)n;
             written += n;
+            g_uploadBytes.store((uint64_t)written);
             zeroRetries = 0;
-            if (wrPos >= sizeof(wrBuf) && !flushBuf()) break;
+            if (wrPos >= WR_CAP && !flushBuf()) break;
         } else if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
             if (++zeroRetries > 120) break;
-            SDL_Delay(2);
+            usleep(2000);
         } else {
             break;
         }
     }
     if (writeErr == 0) flushBuf();
+    g_uploadActive.store(false);
     if (writeErr != 0) {
         close(outFd);
         unlink(partPath);
@@ -2685,7 +2819,7 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
         char msg[160];
         snprintf(msg, sizeof(msg), "WEB UPLOAD: %s (%.1f MB)", fname, (double)written / (1024.0 * 1024.0));
         setToast(msg, false, 4500);
-        snprintf(g_webLastEvent, sizeof(g_webLastEvent), "UPLOADED %s", fname);
+        setWebLastEvent( "UPLOADED %s", fname);
     } else {
         unlink(partPath);
         setToast("UPLOAD INCOMPLETE - REMOVED .PART", true, 4500);
@@ -2697,27 +2831,90 @@ static void handleWebUpload(int cfd, const char* reqHdr, ssize_t hdrRead, const 
     sendHttpResponse(cfd, ok ? "200 OK" : "400 Bad Request", "application/json", resp, (size_t)rlen);
 }
 
-static void pollWebServer() {
-    if (!g_webRunning || g_webListenFd < 0) return;
-    struct sockaddr_in cli;
-    socklen_t clen = sizeof(cli);
-    int cfd = accept(g_webListenFd, (struct sockaddr*)&cli, &clen);
-    if (cfd < 0) return;
+struct NexoraDlArgs {
+    char url[1024];
+    char dest[512];
+};
 
-    // Make accepted client socket blocking with 15s receive timeout so Android uploads never drop
+static void* nexoraDlWorkerThread(void* arg) {
+    NexoraDlArgs* da = (NexoraDlArgs*)arg;
+    uint64_t dlBytes = 0;
+    const char* dlStage = "unknown";
+    int dret = downloadUrlToFile(da->url, da->dest, &dlBytes, &dlStage);
+    if (dret == 0) {
+        setToast("DOWNLOAD COMPLETE - INSTALLING PKG...", false, 4500);
+        int iret = installPkgFile(da->dest);
+        if (iret == 0) setWebLastEvent("DL+INSTALL OK");
+        else setWebLastEvent("INSTALL ERR 0X%08X", (unsigned int)iret);
+    } else {
+        char msg[180];
+        snprintf(msg, sizeof(msg), "DL ERR [%s]: 0X%08X", dlStage, (unsigned int)dret);
+        setToast(msg, true, 6500);
+        setWebLastEvent("DL ERR %s", dlStage);
+    }
+    free(da);
+    g_dlThreadBusy.store(false);
+    return nullptr;
+}
+
+static void* nexoraQueueWorkerThread(void* arg) {
+    (void)arg;
+    int done = 0, failed = 0;
+    while (!g_webStopReq.load()) {
+        char qurl[1024] = "";
+        pthread_mutex_lock(&g_stateMutex);
+        if (g_dlQueueCount <= 0) {
+            pthread_mutex_unlock(&g_stateMutex);
+            break;
+        }
+        snprintf(qurl, sizeof(qurl), "%s", g_dlQueue[0]);
+        for (int i = 1; i < g_dlQueueCount; i++) snprintf(g_dlQueue[i - 1], sizeof(g_dlQueue[0]), "%s", g_dlQueue[i]);
+        g_dlQueueCount--;
+        pthread_mutex_unlock(&g_stateMutex);
+
+        const char* base = strrchr(qurl, '/');
+        char fname[180] = "queued.pkg";
+        if (base && base[1]) {
+            snprintf(fname, sizeof(fname), "%s", base + 1);
+            char* qm = strchr(fname, '?'); if (qm) *qm = '\0';
+        }
+        sanitizeUploadName(fname);
+        if (!isPkgFileName(fname)) strncat(fname, ".pkg", sizeof(fname) - strlen(fname) - 1);
+        mkdirRecursive(NEXORA_PKGS_DIR);
+        char dest[512];
+        snprintf(dest, sizeof(dest), "%s/%s", NEXORA_PKGS_DIR, fname);
+        uint64_t b = 0; const char* st = "";
+        if (downloadUrlToFile(qurl, dest, &b, &st) == 0) { installPkgFile(dest); done++; }
+        else failed++;
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "QUEUE DONE: %d OK, %d FAILED", done, failed);
+    setToast(msg, failed > 0, 5000);
+    setWebLastEvent("Q DONE %d/%d", done, failed);
+    g_dlThreadBusy.store(false);
+    return nullptr;
+}
+
+static void handleWebClient(int cfd) {
+    // Blocking client socket with 30s timeout inside its own worker thread (UI never blocks!)
     int fl = fcntl(cfd, F_GETFL, 0);
     if (fl >= 0) fcntl(cfd, F_SETFL, fl & ~O_NONBLOCK);
     struct timeval tv;
-    tv.tv_sec = 120; tv.tv_usec = 0;
+    tv.tv_sec = 30; tv.tv_usec = 0;
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct timeval tvS;
+    tvS.tv_sec = 15; tvS.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tvS, sizeof(tvS));
     int rcvBuf = 2 * 1024 * 1024;
     setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
-    static char req[16384];
+    NexoraBufGuard reqGuard(16384);
+    if (!reqGuard.ptr) { close(cfd); return; }
+    char* req = (char*)reqGuard.ptr;
     ssize_t n = 0;
     const char* hdrEnd = nullptr;
-    while (n < (ssize_t)sizeof(req) - 1) {
-        ssize_t r = recv(cfd, req + n, sizeof(req) - 1 - (size_t)n, 0);
+    while (n < 16384 - 1) {
+        ssize_t r = recv(cfd, req + n, 16384 - 1 - (size_t)n, 0);
         if (r <= 0) break;
         n += r;
         req[n] = '\0';
@@ -2725,7 +2922,6 @@ static void pollWebServer() {
         if (hdrEnd) break;
     }
     if (n <= 0) { close(cfd); return; }
-
     char method[12] = "", fullUrl[512] = "";
     sscanf(req, "%11s %511s", method, fullUrl);
 
@@ -2763,7 +2959,7 @@ static void pollWebServer() {
             rpiAddr.sin_family = AF_INET;
             rpiAddr.sin_port = htons(12800);
             rpiAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            if (connect(sfd, (struct sockaddr*)&rpiAddr, sizeof(rpiAddr)) != 0) {
+            if (nexoraConnectWithTimeout(sfd, (struct sockaddr*)&rpiAddr, sizeof(rpiAddr), 3) != 0) {
                 close(sfd);
                 const char* err = "{\"ok\":false,\"error\":\"Port 12800 closed: Remote PKG Installer is not running. Use UPLOAD or a direct http:// link in NEXORA.\"}";
                 sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
@@ -2797,35 +2993,59 @@ static void pollWebServer() {
         char dest[512];
         mkdirRecursive(NEXORA_PKGS_DIR);
         snprintf(dest, sizeof(dest), "%s/%s", NEXORA_PKGS_DIR, fname);
-        uint64_t dlBytes = 0;
-        const char* dlStage = "unknown";
-        int dret = downloadUrlToFile(url, dest, &dlBytes, &dlStage);
-        char json[440];
-        if (dret == 0) {
-            int iret = installPkgFile(dest);
-            int jl = snprintf(json, sizeof(json),
-                "{\"ok\":%s,\"stage\":\"install\",\"path\":\"%s\",\"bytes\":%llu,\"install_ret\":%d,\"hex\":\"0x%08X\"}",
-                iret == 0 ? "true" : "false", dest, (unsigned long long)dlBytes, iret, (unsigned int)iret);
-            sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
+        if (!url[0] || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) {
+            const char* err = "{\"ok\":false,\"error\":\"Invalid http/https URL\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
+        } else if (g_dlThreadBusy.exchange(true)) {
+            const char* err = "{\"ok\":false,\"error\":\"Another download is already running\"}";
+            sendHttpResponse(cfd, "409 Conflict", "application/json", err, strlen(err));
         } else {
-            int jl = snprintf(json, sizeof(json),
-                "{\"ok\":false,\"stage\":\"%s\",\"error\":\"download failed\",\"ret\":%d,\"hex\":\"0x%08X\"}",
-                dlStage, dret, (unsigned int)dret);
-            sendHttpResponse(cfd, "500 Internal Server Error", "application/json", json, (size_t)jl);
+            NexoraDlArgs* da = (NexoraDlArgs*)calloc(1, sizeof(NexoraDlArgs));
+            if (!da) {
+                g_dlThreadBusy.store(false);
+                const char* err = "{\"ok\":false,\"error\":\"out of memory\"}";
+                sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
+            } else {
+                snprintf(da->url, sizeof(da->url), "%s", url);
+                snprintf(da->dest, sizeof(da->dest), "%s", dest);
+                pthread_t tid;
+                if (pthread_create(&tid, nullptr, nexoraDlWorkerThread, da) == 0) {
+                    pthread_detach(tid);
+                    setToast("BACKGROUND DOWNLOAD STARTED", false, 3500);
+                    char json[360];
+                    int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"started\":true,\"path\":\"%s\"}", dest);
+                    sendHttpResponse(cfd, "202 Accepted", "application/json", json, (size_t)jl);
+                } else {
+                    free(da);
+                    g_dlThreadBusy.store(false);
+                    const char* err = "{\"ok\":false,\"error\":\"thread create failed\"}";
+                    sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
+                }
+            }
         }
     } else if (strcmp(path, "/api/status") == 0) {
-        refreshSystemStats(false);
-        char json[840];
+        char lastEv[96], dlSt[96], dlNm[160], upNm[160];
+        int qCnt = 0;
+        pthread_mutex_lock(&g_stateMutex);
+        snprintf(lastEv, sizeof(lastEv), "%s", g_webLastEvent);
+        snprintf(dlSt, sizeof(dlSt), "%s", g_dlStage);
+        snprintf(dlNm, sizeof(dlNm), "%s", g_dlName);
+        snprintf(upNm, sizeof(upNm), "%s", g_uploadName);
+        qCnt = g_dlQueueCount;
+        pthread_mutex_unlock(&g_stateMutex);
+        char json[1024];
         int jlen = snprintf(json, sizeof(json),
-            "{\"ver\":\"%s\",\"fw\":\"%s\",\"cpu\":%d,\"soc\":%d,\"fan\":%d,\"hdd_free\":%llu,\"hdd_total\":%llu,\"usb_free\":%llu,\"usb_total\":%llu,\"games\":%d,\"ip\":\"%s\",\"last\":\"%s\",\"dl_active\":%s,\"dl_bytes\":%llu,\"dl_total\":%llu,\"dl_stage\":\"%s\",\"dl_name\":\"%s\",\"dl_speed\":%.2f,\"dl_eta\":%d,\"dl_resumed\":%s,\"q_count\":%d}",
+            "{\"ver\":\"%s\",\"fw\":\"%s\",\"cpu\":%d,\"soc\":%d,\"fan\":%d,\"hdd_free\":%llu,\"hdd_total\":%llu,\"usb_free\":%llu,\"usb_total\":%llu,\"games\":%d,\"ip\":\"%s\",\"last\":\"%s\",\"dl_active\":%s,\"dl_bytes\":%llu,\"dl_total\":%llu,\"dl_stage\":\"%s\",\"dl_name\":\"%s\",\"dl_speed\":%.2f,\"dl_eta\":%d,\"dl_resumed\":%s,\"q_count\":%d,\"up_active\":%s,\"up_bytes\":%llu,\"up_total\":%llu,\"up_name\":\"%s\"}",
             APP_VERSION_STR, g_fwVersion, g_cpuTempC, g_socTempC, g_fanTargetC,
             (unsigned long long)g_hddFreeGB, (unsigned long long)g_hddTotalGB,
             (unsigned long long)g_usbFreeGB, (unsigned long long)g_usbTotalGB,
-            g_gameCount, g_ps4IpStr, g_webLastEvent,
-            g_dlActive ? "true" : "false",
-            (unsigned long long)g_dlBytes, (unsigned long long)g_dlTotal,
-            g_dlStage, g_dlName, g_dlSpeedMBps, g_dlEtaSec,
-            g_dlResumed ? "true" : "false", g_dlQueueCount);
+            g_gameCount, g_ps4IpStr, lastEv,
+            g_dlActive.load() ? "true" : "false",
+            (unsigned long long)g_dlBytes.load(), (unsigned long long)g_dlTotal.load(),
+            dlSt, dlNm, g_dlSpeedMBps.load(), g_dlEtaSec.load(),
+            g_dlResumed.load() ? "true" : "false", qCnt,
+            g_uploadActive.load() ? "true" : "false",
+            (unsigned long long)g_uploadBytes.load(), (unsigned long long)g_uploadTotal.load(), upNm);
         sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jlen);
     } else if (strcmp(path, "/api/fan") == 0) {
         char tbuf[16] = "";
@@ -2836,22 +3056,28 @@ static void pollWebServer() {
         int jlen = snprintf(json, sizeof(json), "{\"ok\":%s,\"fan\":%d,\"ret\":%d}", ok ? "true" : "false", g_fanTargetC, g_fanLastRet);
         sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jlen);
     } else if (strcmp(path, "/api/saves") == 0) {
-        static char json[8192];
-        size_t pos = 0; bool first = true;
-        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
-        appendSaveJsonDir(SAVE_BACKUP_INTERNAL, "HDD", json, sizeof(json), &pos, &first);
-        appendSaveJsonDir(SAVE_BACKUP_USB, "USB0", json, sizeof(json), &pos, &first);
-        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
-        sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+        NexoraBufGuard jg(8192);
+        if (jg.ptr) {
+            char* json = (char*)jg.ptr;
+            size_t pos = 0; bool first = true;
+            pos += (size_t)snprintf(json + pos, 8192 - pos, "[");
+            appendSaveJsonDir(SAVE_BACKUP_INTERNAL, "HDD", json, 8192, &pos, &first);
+            appendSaveJsonDir(SAVE_BACKUP_USB, "USB0", json, 8192, &pos, &first);
+            pos += (size_t)snprintf(json + pos, 8192 - pos, "]");
+            sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+        }
     } else if (strcmp(path, "/api/pkgs") == 0) {
-        static char json[8192];
-        size_t pos = 0; bool first = true;
-        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
-        appendPkgJsonDir(NEXORA_PKGS_DIR, json, sizeof(json), &pos, &first);
-        appendPkgJsonDir("/data", json, sizeof(json), &pos, &first);
-        appendPkgJsonDir("/mnt/usb0", json, sizeof(json), &pos, &first);
-        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
-        sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+        NexoraBufGuard jg(8192);
+        if (jg.ptr) {
+            char* json = (char*)jg.ptr;
+            size_t pos = 0; bool first = true;
+            pos += (size_t)snprintf(json + pos, 8192 - pos, "[");
+            appendPkgJsonDir(NEXORA_PKGS_DIR, json, 8192, &pos, &first);
+            appendPkgJsonDir("/data", json, 8192, &pos, &first);
+            appendPkgJsonDir("/mnt/usb0", json, 8192, &pos, &first);
+            pos += (size_t)snprintf(json + pos, 8192 - pos, "]");
+            sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
+        }
     } else if (strcmp(path, "/api/install") == 0) {
         char pkgPath[512] = "";
         if (getQueryParam(query, "path", pkgPath, sizeof(pkgPath)) && pkgPath[0] == '/') {
@@ -2891,10 +3117,16 @@ static void pollWebServer() {
     } else if (strcmp(path, "/api/queue/add") == 0) {
         char u[1024] = "";
         if (getQueryParam(query, "url", u, sizeof(u)) && (strncmp(u, "http://", 7) == 0 || strncmp(u, "https://", 8) == 0)) {
+            int qNow = -1;
+            pthread_mutex_lock(&g_stateMutex);
             if (g_dlQueueCount < MAX_DL_QUEUE) {
                 snprintf(g_dlQueue[g_dlQueueCount++], sizeof(g_dlQueue[0]), "%s", u);
+                qNow = g_dlQueueCount;
+            }
+            pthread_mutex_unlock(&g_stateMutex);
+            if (qNow >= 0) {
                 char json[120];
-                int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"count\":%d}", g_dlQueueCount);
+                int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"count\":%d}", qNow);
                 sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
             } else {
                 const char* err = "{\"ok\":false,\"error\":\"queue full\"}";
@@ -2905,39 +3137,49 @@ static void pollWebServer() {
             sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
         }
     } else if (strcmp(path, "/api/queue/list") == 0) {
-        static char json[16384];
-        size_t pos = 0;
-        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
-        for (int i = 0; i < g_dlQueueCount; i++) {
-            pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "%s\"%s\"", i == 0 ? "" : ",", g_dlQueue[i]);
+        NexoraBufGuard jg(16384);
+        if (jg.ptr) {
+            char* json = (char*)jg.ptr;
+            size_t pos = 0;
+            pthread_mutex_lock(&g_stateMutex);
+            pos += (size_t)snprintf(json + pos, 16384 - pos, "[");
+            for (int i = 0; i < g_dlQueueCount && pos < 16384 - 1100; i++) {
+                pos += (size_t)snprintf(json + pos, 16384 - pos, "%s\"%s\"", i == 0 ? "" : ",", g_dlQueue[i]);
+            }
+            pos += (size_t)snprintf(json + pos, 16384 - pos, "]");
+            pthread_mutex_unlock(&g_stateMutex);
+            sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
         }
-        pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
-        sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
     } else if (strcmp(path, "/api/queue/clear") == 0) {
+        pthread_mutex_lock(&g_stateMutex);
         g_dlQueueCount = 0;
+        pthread_mutex_unlock(&g_stateMutex);
         const char* ok = "{\"ok\":true,\"count\":0}";
         sendHttpResponse(cfd, "200 OK", "application/json", ok, strlen(ok));
     } else if (strcmp(path, "/api/queue/run") == 0) {
-        int done = 0, failed = 0;
-        while (g_dlQueueCount > 0) {
-            char qurl[1024];
-            snprintf(qurl, sizeof(qurl), "%s", g_dlQueue[0]);
-            for (int i = 1; i < g_dlQueueCount; i++) snprintf(g_dlQueue[i - 1], sizeof(g_dlQueue[0]), "%s", g_dlQueue[i]);
-            g_dlQueueCount--;
-            const char* base = strrchr(qurl, '/');
-            char fname[180] = "queued.pkg";
-            if (base && base[1]) {
-                snprintf(fname, sizeof(fname), "%s", base + 1);
-                char* qm = strchr(fname, '?'); if (qm) *qm = '\0';
+        int qNow = 0;
+        pthread_mutex_lock(&g_stateMutex);
+        qNow = g_dlQueueCount;
+        pthread_mutex_unlock(&g_stateMutex);
+        if (qNow <= 0) {
+            const char* ok = "{\"ok\":false,\"error\":\"Queue is empty\"}";
+            sendHttpResponse(cfd, "400 Bad Request", "application/json", ok, strlen(ok));
+        } else if (g_dlThreadBusy.exchange(true)) {
+            const char* err = "{\"ok\":false,\"error\":\"A download is already running\"}";
+            sendHttpResponse(cfd, "409 Conflict", "application/json", err, strlen(err));
+        } else {
+            pthread_t tid;
+            if (pthread_create(&tid, nullptr, nexoraQueueWorkerThread, nullptr) == 0) {
+                pthread_detach(tid);
+                char json[120];
+                int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"started\":true,\"count\":%d}", qNow);
+                sendHttpResponse(cfd, "202 Accepted", "application/json", json, (size_t)jl);
+            } else {
+                g_dlThreadBusy.store(false);
+                const char* err = "{\"ok\":false,\"error\":\"thread create failed\"}";
+                sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
             }
-            char dest[512]; snprintf(dest, sizeof(dest), "%s/%s", NEXORA_PKGS_DIR, fname);
-            uint64_t b = 0; const char* st = "";
-            if (downloadUrlToFile(qurl, dest, &b, &st) == 0) { installPkgFile(dest); done++; }
-            else failed++;
         }
-        char json[120];
-        int jl = snprintf(json, sizeof(json), "{\"ok\":true,\"done\":%d,\"failed\":%d}", done, failed);
-        sendHttpResponse(cfd, "200 OK", "application/json", json, (size_t)jl);
     } else if (strcmp(path, "/api/files/list") == 0) {
         char dkey[32] = "pkgs";
         getQueryParam(query, "dir", dkey, sizeof(dkey));
@@ -2946,24 +3188,27 @@ static void pollWebServer() {
             const char* err = "{\"ok\":false,\"error\":\"bad dir\"}";
             sendHttpResponse(cfd, "400 Bad Request", "application/json", err, strlen(err));
         } else {
-            static char json[12288];
-            size_t pos = 0; bool first = true;
-            pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "[");
-            DIR* d = opendir(root);
-            if (d) {
-                struct dirent* ent;
-                while ((ent = readdir(d)) != nullptr && pos < sizeof(json) - 256) {
-                    if (ent->d_name[0] == '.') continue;
-                    char full[600]; snprintf(full, sizeof(full), "%s/%s", root, ent->d_name);
-                    int fd = open(full, O_RDONLY); uint64_t fsz = 0;
-                    if (fd >= 0) { off_t s = lseek(fd, 0, SEEK_END); if (s > 0) fsz = (uint64_t)s; close(fd); }
-                    pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "%s{\"name\":\"%s\",\"mb\":%.2f}", first ? "" : ",", ent->d_name, (double)fsz / 1048576.0);
-                    first = false;
+            NexoraBufGuard jg(12288);
+            if (jg.ptr) {
+                char* json = (char*)jg.ptr;
+                size_t pos = 0; bool first = true;
+                pos += (size_t)snprintf(json + pos, 12288 - pos, "[");
+                DIR* d = opendir(root);
+                if (d) {
+                    struct dirent* ent;
+                    while ((ent = readdir(d)) != nullptr && pos < 12288 - 256) {
+                        if (ent->d_name[0] == '.') continue;
+                        char full[600]; snprintf(full, sizeof(full), "%s/%s", root, ent->d_name);
+                        int fd = open(full, O_RDONLY); uint64_t fsz = 0;
+                        if (fd >= 0) { off_t s = lseek(fd, 0, SEEK_END); if (s > 0) fsz = (uint64_t)s; close(fd); }
+                        pos += (size_t)snprintf(json + pos, 12288 - pos, "%s{\"name\":\"%s\",\"mb\":%.2f}", first ? "" : ",", ent->d_name, (double)fsz / 1048576.0);
+                        first = false;
+                    }
+                    closedir(d);
                 }
-                closedir(d);
+                pos += (size_t)snprintf(json + pos, 12288 - pos, "]");
+                sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
             }
-            pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]");
-            sendHttpResponse(cfd, "200 OK", "application/json", json, pos);
         }
     } else if (strcmp(path, "/api/files/delete") == 0) {
         char dkey[32] = "", fname[256] = "";
@@ -3005,7 +3250,7 @@ static void pollWebServer() {
             ".item .meta{font-size:11px;color:var(--mut)}.badge{font-size:10px;padding:2px 6px;border-radius:6px;background:#172d50;color:var(--acc)}"
             "#toast{position:sticky;top:8px;z-index:9;display:none;background:#132642;border:1px solid var(--warn);color:var(--warn);padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:10px}"
             "</style></head><body>"
-            "<div class=hdr><div class=brand>NEXORA WEB STUDIO</div><div style=\"display:flex;align-items:center;gap:8px\"><button id=langBtn style=\"flex:0;padding:4px 10px;font-size:11px\" onclick=toggleLang()>AR/EN</button><span class=ver>v01.03</span></div></div>"
+            "<div class=hdr><div class=brand>NEXORA WEB STUDIO</div><div style=\"display:flex;align-items:center;gap:8px\"><button id=langBtn style=\"flex:0;padding:4px 10px;font-size:11px\" onclick=toggleLang()>AR/EN</button><span class=ver>v01.04</span></div></div>"
             "<div id=toast></div>"
 
             "<div class=card><h2>Live Console Monitor</h2><div class=grid>"
@@ -3071,7 +3316,7 @@ static void pollWebServer() {
             "async function dl(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}"
             "document.getElementById('b_dl').style.width='10%';document.getElementById('t_dl_stage').textContent='Connecting...';toast('Downloading directly to PS4...');"
             "try{const d=await (await fetch('/api/download?url='+encodeURIComponent(u))).json();"
-            "if(d.ok){document.getElementById('b_dl').style.width='100%';document.getElementById('t_dl_pct').textContent='100%';document.getElementById('t_dl_stage').textContent='Install Started';toast('Downloaded & install started! Check PS4 notifications');loadPkgs();}"
+            "if(d.ok&&d.started){document.getElementById('t_dl_stage').textContent='Started in background...';toast('Download running in background (app stays responsive)');stat();}else if(d.ok){document.getElementById('b_dl').style.width='100%';document.getElementById('t_dl_pct').textContent='100%';document.getElementById('t_dl_stage').textContent='Install Started';toast('Downloaded & install started! Check PS4 notifications');loadPkgs();}"
             "else{document.getElementById('t_dl_stage').textContent='Failed: '+(d.stage||'')+' '+(d.hex||'');toast('Error ['+(d.stage||'err')+']: '+(d.hex||d.error),true);}}"
             "catch(e){toast('Connection error: '+e.message,true);}stat();}"
             "function up(){const f=document.getElementById('f').files[0];if(!f){toast('Choose a file first',true);return;}"
@@ -3087,14 +3332,63 @@ static void pollWebServer() {
             "toast('Uploading '+f.name+'...');xhr.send(f);}"
             "async function loadPkgs(){try{const l=await (await fetch('/api/pkgs')).json();"
             "document.getElementById('pkgs').innerHTML=l.length?l.map(p=>`<div class=item><div><b>${p.name}</b><div class=meta>${p.mb} MB &middot; <span class=badge>${p.path.startsWith('/mnt/usb0')?'USB0':'HDD'}</span></div></div><div style=display:flex;gap:6px><button style=flex:0;padding:8px 10px onclick=\"sha('${encodeURIComponent(p.path)}')\">SHA</button><button class=g style=flex:0;padding:8px 12px onclick=\"inst('${encodeURIComponent(p.path)}')\">INSTALL</button></div></div>`).join(''):'No .pkg files found';}catch(e){}}"
-            "async function sha(p){toast('Calculating SHA-256...');const d=await (await fetch('/api/pkg/sha256?path='+p)).json();toast(d.ok?'SHA-256: '+d.sha256:'SHA error',!d.ok);}async function cleanTemp(){const d=await (await fetch('/api/system/cleanup')).json();toast('Cleaned '+d.removed+' .part files ('+d.freed_mb+' MB freed)');stat();}async function checkOta(){toast('Checking GitHub releases...');const d=await (await fetch('/api/update/check')).json();toast(d.ok?('Current: '+d.current+' | Latest: '+d.latest):'No release tag found or offline',!d.ok);}async function addQ(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste URL first',true);return;}const d=await (await fetch('/api/queue/add?url='+encodeURIComponent(u))).json();toast(d.ok?'Queued! Total: '+d.count:d.error,!d.ok);stat();}async function clearQ(){await fetch('/api/queue/clear');toast('Queue cleared');stat();}async function runQ(){toast('Running queue sequentially...');const d=await (await fetch('/api/queue/run')).json();toast('Queue done: '+d.done+' ok, '+d.failed+' failed',d.failed>0);loadPkgs();stat();}async function loadFiles(){const l=await (await fetch('/api/files/list?dir=pkgs')).json();document.getElementById('filesBox').innerHTML=l.length?l.map(f=>`<div class=item><span>${f.name} (${f.mb} MB)</span><button style=flex:0;padding:4px 8px;background:#3a1622;color:#ff5c77 onclick=\"delF('pkgs','${encodeURIComponent(f.name)}')\">DEL</button></div>`).join(''):'Empty';}async function delF(dir,n){if(!confirm('Delete '+decodeURIComponent(n)+'?'))return;const d=await (await fetch('/api/files/delete?dir='+dir+'&name='+n)).json();toast(d.ok?'Deleted':'Delete failed',!d.ok);loadFiles();loadPkgs();stat();}async function inst(p){toast('Starting install...');const d=await (await fetch('/api/install?path='+p)).json();toast(d.ok?'Install started! Check PS4 notifications':'Install failed: '+d.hex,!d.ok);}"
+            "async function sha(p){toast('Calculating SHA-256...');const d=await (await fetch('/api/pkg/sha256?path='+p)).json();toast(d.ok?'SHA-256: '+d.sha256:'SHA error',!d.ok);}async function cleanTemp(){const d=await (await fetch('/api/system/cleanup')).json();toast('Cleaned '+d.removed+' .part files ('+d.freed_mb+' MB freed)');stat();}async function checkOta(){toast('Checking GitHub releases...');const d=await (await fetch('/api/update/check')).json();toast(d.ok?('Current: '+d.current+' | Latest: '+d.latest):'No release tag found or offline',!d.ok);}async function addQ(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste URL first',true);return;}const d=await (await fetch('/api/queue/add?url='+encodeURIComponent(u))).json();toast(d.ok?'Queued! Total: '+d.count:d.error,!d.ok);stat();}async function clearQ(){await fetch('/api/queue/clear');toast('Queue cleared');stat();}async function runQ(){const d=await (await fetch('/api/queue/run')).json();toast(d.started?('Queue started in background ('+d.count+' items)'):(d.error||'Queue error'),!d.ok);stat();}async function loadFiles(){const l=await (await fetch('/api/files/list?dir=pkgs')).json();document.getElementById('filesBox').innerHTML=l.length?l.map(f=>`<div class=item><span>${f.name} (${f.mb} MB)</span><button style=flex:0;padding:4px 8px;background:#3a1622;color:#ff5c77 onclick=\"delF('pkgs','${encodeURIComponent(f.name)}')\">DEL</button></div>`).join(''):'Empty';}async function delF(dir,n){if(!confirm('Delete '+decodeURIComponent(n)+'?'))return;const d=await (await fetch('/api/files/delete?dir='+dir+'&name='+n)).json();toast(d.ok?'Deleted':'Delete failed',!d.ok);loadFiles();loadPkgs();stat();}async function inst(p){toast('Starting install...');const d=await (await fetch('/api/install?path='+p)).json();toast(d.ok?'Install started! Check PS4 notifications':'Install failed: '+d.hex,!d.ok);}"
             "async function loadSaves(){try{const l=await (await fetch('/api/saves')).json();"
             "document.getElementById('saves').innerHTML=l.length?l.map(s=>`<div class=item><div><b>${s.id}</b><div class=meta>${s.files} files &middot; ${s.mb} MB</div></div><span class=badge>${s.loc}</span></div>`).join(''):'No backups yet';}catch(e){}}"
-            "stat();loadPkgs();loadSaves();setInterval(stat,2500);"
+            "stat();loadPkgs();loadSaves();setInterval(stat,1000);"
             "</script></body></html>";
         sendHttpResponse(cfd, "200 OK", "text/html; charset=utf-8", html, strlen(html));
     }
     close(cfd);
+}
+
+struct NexoraClientArg { int cfd; };
+
+static void* webClientThreadFunc(void* arg) {
+    NexoraClientArg* ca = (NexoraClientArg*)arg;
+    int cfd = ca->cfd;
+    free(ca);
+    handleWebClient(cfd);
+    g_webClientCount.fetch_sub(1);
+    return nullptr;
+}
+
+static void* webServerThreadFunc(void* arg) {
+    (void)arg;
+    while (!g_webStopReq.load()) {
+        int lfd = g_webListenFd;
+        if (lfd < 0) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(lfd, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 400000; // 400ms wake interval for clean shutdown
+        int sel = select(lfd + 1, &rfds, nullptr, nullptr, &tv);
+        if (sel <= 0) continue;
+        if (g_webStopReq.load()) break;
+        struct sockaddr_in cli;
+        socklen_t clen = sizeof(cli);
+        int cfd = accept(lfd, (struct sockaddr*)&cli, &clen);
+        if (cfd < 0) continue;
+        if (g_webClientCount.load() >= 8) {
+            close(cfd);
+            continue;
+        }
+        NexoraClientArg* ca = (NexoraClientArg*)malloc(sizeof(NexoraClientArg));
+        if (!ca) { close(cfd); continue; }
+        ca->cfd = cfd;
+        g_webClientCount.fetch_add(1);
+        pthread_t tid;
+        if (pthread_create(&tid, nullptr, webClientThreadFunc, ca) == 0) {
+            pthread_detach(tid);
+        } else {
+            g_webClientCount.fetch_sub(1);
+            free(ca);
+            close(cfd);
+        }
+    }
+    return nullptr;
 }
 
 static void loadSaveBackupsList() {
@@ -3338,6 +3632,20 @@ static void renderHeader(const char* subtitle) {
     char statBuf[96];
     snprintf(statBuf, sizeof(statBuf), "GAMES: %d  FAV: %d  %s", g_gameCount, g_favCount, t.name);
     drawText(statBuf, 1340, 44, 3, 200, 225, 248);
+    if (g_dlActive.load()) {
+        uint64_t b = g_dlBytes.load(), tot = g_dlTotal.load();
+        double sp = g_dlSpeedMBps.load();
+        char act[64];
+        if (tot > 0) snprintf(act, sizeof(act), "DL %d%% %.1fMB/S", (int)((b * 100ULL) / tot), sp);
+        else snprintf(act, sizeof(act), "DL %.1fMB", (double)b / 1048576.0);
+        drawText(act, 1340, 82, 2, 80, 245, 175);
+    } else if (g_uploadActive.load()) {
+        uint64_t b = g_uploadBytes.load(), tot = g_uploadTotal.load();
+        char act[64];
+        if (tot > 0) snprintf(act, sizeof(act), "UP %d%% %.1fMB", (int)((b * 100ULL) / tot), (double)b / 1048576.0);
+        else snprintf(act, sizeof(act), "UP %.1fMB", (double)b / 1048576.0);
+        drawText(act, 1340, 82, 2, 255, 220, 100);
+    }
 }
 
 static void renderFooter(const char* hints) {
@@ -3345,11 +3653,25 @@ static void renderFooter(const char* hints) {
     drawRect(0, SCREEN_H - 76, SCREEN_W, 76, t.hdrR, t.hdrG, t.hdrB);
     drawRect(0, SCREEN_H - 76, SCREEN_W, 2, t.brdR, t.brdG, t.brdB);
     drawText(hints, 48, SCREEN_H - 48, 2, 200, 225, 248);
+    char localToast[220];
+    bool localErr = false;
+    bool showToast = false;
+    pthread_mutex_lock(&g_toastMutex);
+    if (g_toastPending) {
+        g_toastExpireMs = SDL_GetTicks() + g_toastDurationMs;
+        g_toastPending = false;
+    }
     if (g_toastText[0] != '\0' && SDL_GetTicks() < g_toastExpireMs) {
+        snprintf(localToast, sizeof(localToast), "%s", g_toastText);
+        localErr = g_toastIsError;
+        showToast = true;
+    }
+    pthread_mutex_unlock(&g_toastMutex);
+    if (showToast) {
         int bx = 60, by = SCREEN_H - 148, bw = SCREEN_W - 120, bh = 58;
-        drawRect(bx, by, bw, bh, g_toastIsError ? 95 : 18, g_toastIsError ? 26 : 72, g_toastIsError ? 32 : 60);
-        drawBorder(bx, by, bw, bh, g_toastIsError ? 255 : 50, g_toastIsError ? 100 : 240, g_toastIsError ? 110 : 180);
-        drawTextClipped(g_toastText, bx + 24, by + 19, 3, 76, 255, 255, 255);
+        drawRect(bx, by, bw, bh, localErr ? 95 : 18, localErr ? 26 : 72, localErr ? 32 : 60);
+        drawBorder(bx, by, bw, bh, localErr ? 255 : 50, localErr ? 100 : 240, localErr ? 110 : 180);
+        drawTextClipped(localToast, bx + 24, by + 19, 3, 76, 255, 255, 255);
     }
 }
 
@@ -4523,7 +4845,7 @@ static void handleInput() {
         g_holdDirMask = 0;
     }
 
-    if (pressed & ORBIS_PAD_BUTTON_OPTIONS) { g_running = false; return; }
+    if (pressed & ORBIS_PAD_BUTTON_OPTIONS) { g_running.store(false); return; }
 
     if (g_screen == SCREEN_FILE_PICKER) {
         if (pressed & ORBIS_PAD_BUTTON_CIRCLE) { g_screen = g_pickerReturnScreen; return; }
@@ -4713,7 +5035,7 @@ int main(int argc, char* argv[]) {
     memset(&g_padState, 0, sizeof(g_padState));
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) cleanExitToHome();
-    g_window = SDL_CreateWindow("NEXORA GAME STUDIO v01.03", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
+    g_window = SDL_CreateWindow("NEXORA GAME STUDIO v01.04", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
     if (!g_window) cleanExitToHome();
     g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
     if (!g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, 0);
@@ -4732,10 +5054,9 @@ int main(int argc, char* argv[]) {
     scanAllGames();
     refreshSystemStats(true);
 
-    while (g_running) {
+    while (g_running.load()) {
         SDL_Event ev;
-        while (SDL_PollEvent(&ev)) if (ev.type == SDL_QUIT) g_running = false;
-        pollWebServer();
+        while (SDL_PollEvent(&ev)) if (ev.type == SDL_QUIT) g_running.store(false);
         handleInput();
         if (g_screen == SCREEN_HOME) renderHome();
         else if (g_screen == SCREEN_LIBRARY) renderListScreen(false);
