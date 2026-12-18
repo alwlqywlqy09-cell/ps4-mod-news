@@ -4,7 +4,7 @@ CXX       := clang++
 LD        := ld.lld
 
 TITLE      := NEXORA GAME STUDIO
-VERSION    := 01.03
+VERSION    := 01.04
 TITLE_ID   := BREW00001
 CONTENT_ID := IV0000-$(TITLE_ID)_00-MYPS4HOMEBREW000
 
