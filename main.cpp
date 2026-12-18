@@ -3077,33 +3077,44 @@ static void handleWebClient(int cfd) {
                 rpiAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                 if (nexoraConnectWithTimeout(sfd, (struct sockaddr*)&rpiAddr, sizeof(rpiAddr), 4) != 0) {
                     close(sfd);
-                    const char* err = "{\"ok\":false,\"error\":\"Remote Package Installer is not listening on PS4 port 12800. Start it on the PS4 first.\"}";
+                    const char* err = "{\"ok\":false,\"stage\":\"connect\",\"error\":\"Remote Package Installer is not listening on 127.0.0.1:12800. Start RPI on the PS4 first.\"}";
                     sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
                 } else {
+                    // Bound both directions: never leave the phone waiting forever for RPI.
+                    struct timeval ioTimeout; ioTimeout.tv_sec = 6; ioTimeout.tv_usec = 0;
+                    setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout, sizeof(ioTimeout));
+                    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, sizeof(ioTimeout));
                     char body[2300], reqPkt[2800];
                     int bl = snprintf(body, sizeof(body), "{\"type\":\"direct\",\"packages\":[\"%s\"]}", url);
                     int rl = snprintf(reqPkt, sizeof(reqPkt),
-                        "POST /api/install HTTP/1.1\r\nHost: 127.0.0.1:12800\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bl, body);
-                    bool sent = (bl > 0 && (size_t)bl < sizeof(body) && rl > 0 && (size_t)rl < sizeof(reqPkt));
-                    if (sent) sendAll(sfd, reqPkt, (size_t)rl);
+                        "POST /api/install HTTP/1.1\r\nHost: 127.0.0.1:12800\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bl, body);
+                    bool packetOk = (bl > 0 && (size_t)bl < sizeof(body) && rl > 0 && (size_t)rl < sizeof(reqPkt));
+                    if (packetOk) sendAll(sfd, reqPkt, (size_t)rl);
                     char rpiResp[2048]; memset(rpiResp, 0, sizeof(rpiResp));
-                    ssize_t rn = sent ? recv(sfd, rpiResp, sizeof(rpiResp) - 1, 0) : -1;
+                    ssize_t rn = packetOk ? recv(sfd, rpiResp, sizeof(rpiResp) - 1, 0) : -1;
+                    int savedErr = errno;
                     close(sfd);
-                    if (rn <= 0) {
-                        const char* err = "{\"ok\":false,\"error\":\"No response from Remote Package Installer\"}";
-                        sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
+                    if (!packetOk) {
+                        const char* err = "{\"ok\":false,\"stage\":\"request\",\"error\":\"Could not prepare Remote Package Installer request\"}";
+                        sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
+                    } else if (rn <= 0) {
+                        char err[512];
+                        snprintf(err, sizeof(err), "{\"ok\":false,\"stage\":\"response\",\"sent\":true,\"error\":\"Request was sent, but RPI did not return a response (socket error %d). Check RPI status and its install queue.\"}", savedErr);
+                        sendHttpResponse(cfd, "504 Gateway Timeout", "application/json", err, strlen(err));
                     } else {
                         rpiResp[rn] = '\0';
                         const char* sep = strstr(rpiResp, "\r\n\r\n");
-                        const char* bodyOut = sep ? sep + 4 : rpiResp;
+                        const char* bodyOut = sep ? sep + 4 : "{}";
                         int statusCode = 0;
                         const char* firstSpace = strchr(rpiResp, ' ');
                         if (firstSpace) statusCode = atoi(firstSpace + 1);
                         if (statusCode >= 200 && statusCode < 300) {
-                            sendHttpResponse(cfd, "200 OK", "application/json", bodyOut, strlen(bodyOut));
-                            setWebLastEvent("RPI DIRECT URL SENT");
+                            char out[2304];
+                            snprintf(out, sizeof(out), "{\"ok\":true,\"stage\":\"accepted\",\"message\":\"RPI accepted the request. Check the RPI queue on PS4.\",\"rpi\":%s}", bodyOut);
+                            sendHttpResponse(cfd, "200 OK", "application/json", out, strlen(out));
+                            setWebLastEvent("RPI DIRECT URL ACCEPTED");
                         } else {
-                            const char* err = "{\"ok\":false,\"error\":\"Remote Package Installer rejected the request\"}";
+                            const char* err = "{\"ok\":false,\"stage\":\"rejected\",\"error\":\"Remote Package Installer rejected the request. Verify the RPI API/version.\"}";
                             sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
                         }
                     }
@@ -3619,6 +3630,18 @@ static void handleWebClient(int cfd) {
             ".item{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #1a2d4e;padding:9px 0;gap:8px;font-size:13px}"
             ".item .meta{font-size:11px;color:var(--mut)}.badge{font-size:10px;padding:2px 6px;border-radius:6px;background:#172d50;color:var(--acc)}"
             "#toast{position:sticky;top:8px;z-index:9;display:none;background:#132642;border:1px solid var(--warn);color:var(--warn);padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:10px}"
+            "/* NEXORA responsive redesign */"
+            "body{padding:clamp(14px,3vw,34px);font-size:16px}body> .hdr,body> #toast,body> .card{width:min(100%,1180px);margin-left:auto;margin-right:auto}"
+            ".hdr{padding:18px 4px 24px}.brand{font-size:clamp(23px,3vw,34px);letter-spacing:1px}.ver{font-size:13px;padding:6px 12px}"
+            ".card{padding:clamp(18px,2.5vw,28px);border-radius:20px;margin-bottom:18px;box-shadow:0 12px 34px rgba(0,0,0,.28)}"
+            "h2{font-size:clamp(14px,1.6vw,18px);letter-spacing:1.2px;margin-bottom:16px}"
+            ".grid{gap:12px}.stat{padding:15px;border-radius:14px}.stat .k{font-size:12px}.stat .v{font-size:clamp(20px,2.2vw,27px)}"
+            "button{min-height:46px;padding:13px 16px;border-radius:12px;font-size:14px;cursor:pointer;transition:transform .12s,filter .12s}button:active{transform:scale(.98)}button:disabled{opacity:.55;cursor:wait}"
+            "input,select,textarea{font:inherit;min-height:48px;border-radius:12px;padding:13px 15px}input[type=url]{width:100%;margin:4px 0 12px;background:#091224;color:var(--txt);border:1px solid var(--brd);outline:none}input:focus,textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(54,209,255,.12)}"
+            ".btns{gap:10px}.barWrap{height:13px;margin-top:14px}.barText{font-size:13px;margin-top:8px}#toast{padding:14px 16px;border-radius:13px;font-size:14px;line-height:1.55}"
+            ".item{padding:13px 0;gap:12px}.fsRow{padding:13px 0;font-size:14px}.fsPath{font-size:13px;padding:10px 12px}"
+            "@media(min-width:900px){body{padding:28px 34px}.card{margin-bottom:20px}.grid{grid-template-columns:repeat(4,minmax(0,1fr))}.btns button{min-height:50px}}"
+            "@media(max-width:520px){body{padding:10px}.hdr{padding:12px 2px 16px}.card{padding:15px;margin-bottom:12px;border-radius:16px}.grid{gap:8px}.stat{padding:11px}.btns button{flex:1 1 100%;min-height:46px}h2{font-size:13px}.brand{font-size:20px}}"
             "</style></head><body>"
             "<div class=hdr><div class=brand>NEXORA WEB STUDIO</div><div style=\"display:flex;align-items:center;gap:8px\"><button id=langBtn style=\"flex:0;padding:4px 10px;font-size:11px\" onclick=toggleLang()>AR/EN</button><span class=ver>v01.04</span></div></div>"
             "<div id=toast></div>"
@@ -3712,7 +3735,7 @@ static void handleWebClient(int cfd) {
             "document.getElementById('t_dl_pct').textContent=d.dl_total>0?pct.toFixed(0)+'%':'...';}"
             "}catch(e){}}"
             "async function setFan(t){const d=await (await fetch('/api/fan?temp='+t)).json();toast(d.ok?'Fan threshold set to '+d.fan+' C':'Fan error: '+d.ret,!d.ok);stat();}"
-            "async function dpi(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}toast('Sending direct PKG URL to PS4 Remote Package Installer...');try{const d=await (await fetch('/api/dpi?url='+encodeURIComponent(u))).json();toast(d.error?d.error:'Request accepted by Remote Package Installer. Check PS4 Notifications.',!!d.error);}catch(e){toast('DPI error: '+e.message,true);}}"
+            "async function dpi(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}if(!/^https?:\/\//i.test(u)){toast('URL must start with http:// or https://',true);return;}const b=document.querySelector('button[onclick=\"dpi()\"]');if(b){b.disabled=true;b.textContent='CONNECTING TO RPI...';}const stage=document.getElementById('t_dl_stage');const bar=document.getElementById('b_dl');if(stage)stage.textContent='Connecting to PS4 Remote Package Installer...';if(bar)bar.style.width='12%';toast('Connecting to RPI on PS4 port 12800...');const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),15000);try{const r=await fetch('/api/dpi?url='+encodeURIComponent(u),{signal:ctl.signal,cache:'no-store'});const raw=await r.text();let d={};try{d=JSON.parse(raw)}catch(_){d={ok:false,error:'Invalid response from PS4 web server'};}if(d.ok){if(bar)bar.style.width='100%';if(stage)stage.textContent='RPI accepted request · Check PS4 RPI queue';toast(d.message||'RPI accepted the request. Check its queue on PS4.',false);}else{if(stage)stage.textContent='Failed at '+(d.stage||'request');toast((d.error||('RPI request failed (HTTP '+r.status+')'))+(d.sent?' — request was sent; verify RPI queue before retrying.':''),true);}}catch(e){if(stage)stage.textContent=e.name==='AbortError'?'Timed out waiting for RPI':'Connection failed';toast(e.name==='AbortError'?'Timed out after 15 seconds. Check whether RPI is running on PS4.':'DPI connection error: '+e.message,true);}finally{clearTimeout(timer);if(b){b.disabled=false;b.textContent='INSTALL DIRECTLY ON PS4 (RPI)';}}}"
             "async function dl(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}"
             "document.getElementById('b_dl').style.width='10%';document.getElementById('t_dl_stage').textContent='Connecting...';toast('Downloading directly to PS4...');"
             "try{const d=await (await fetch('/api/download?url='+encodeURIComponent(u))).json();"
