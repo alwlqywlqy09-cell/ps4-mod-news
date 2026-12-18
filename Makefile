@@ -83,4 +83,8 @@ $(CONTENT_ID).pkg: pkg/pkg.gp4
 clean:
 	rm -rf $(ODIR) pkg/eboot.bin pkg/sce_sys/param.sfo pkg/pkg.gp4 pkg/sce_module/*.prx *.pkg
 
-.PHONY: all clean
+prx:
+	@test -n "$(GOLDHEN_SDK)" || (echo "Set GOLDHEN_SDK to a built GoldHEN_Plugins_SDK directory"; exit 1)
+	$(MAKE) -C prx OO_PS4_TOOLCHAIN="$(OO_PS4_TOOLCHAIN)" GOLDHEN_SDK="$(GOLDHEN_SDK)"
+
+.PHONY: all clean prx

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -1771,6 +1772,96 @@ static void sendAll(int fd, const char* data, size_t len) {
     }
 }
 
+static bool rpiSendAll(int fd, const char* data, size_t len, size_t* sentOut) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) errno = EPIPE;
+        if (sentOut) *sentOut = sent;
+        return false;
+    }
+    if (sentOut) *sentOut = sent;
+    return true;
+}
+
+static bool rpiHeaderValueContainsIgnoreCase(const char* start, const char* end, const char* token) {
+    if (!start || !end || !token) return false;
+    size_t tokenLen = strlen(token);
+    if (!tokenLen || end < start || (size_t)(end - start) < tokenLen) return false;
+    for (const char* p = start; (size_t)(end - p) >= tokenLen; ++p) {
+        size_t i = 0;
+        while (i < tokenLen && tolower((unsigned char)p[i]) == tolower((unsigned char)token[i])) ++i;
+        if (i == tokenLen) return true;
+    }
+    return false;
+}
+
+static bool rpiReadHttpResponse(int fd, char* response, size_t capacity, int* statusCode, int* savedErr) {
+    if (!response || capacity < 16 || !statusCode || !savedErr) return false;
+    response[0] = '\0';
+    *statusCode = 0;
+    *savedErr = 0;
+    size_t used = 0;
+    size_t headerBytes = 0;
+    long long contentLength = -1;
+    bool chunked = false;
+    while (used + 1 < capacity) {
+        ssize_t n = recv(fd, response + used, capacity - used - 1, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            *savedErr = errno;
+            return false;
+        }
+        if (n == 0) {
+            if (!headerBytes) { *savedErr = ECONNRESET; return false; }
+            if (contentLength >= 0 && used < headerBytes + (size_t)contentLength) { *savedErr = ECONNRESET; return false; }
+            if (chunked && strncmp(response + headerBytes, "0\r\n\r\n", 5) != 0 &&
+                !strstr(response + headerBytes, "\r\n0\r\n\r\n")) { *savedErr = ECONNRESET; return false; }
+            return true;
+        }
+        used += (size_t)n;
+        response[used] = '\0';
+
+        char* headerEnd = strstr(response, "\r\n\r\n");
+        if (!headerEnd) continue;
+        headerBytes = (size_t)(headerEnd + 4 - response);
+        if (*statusCode == 0) {
+            int parsedStatus = 0;
+            if (sscanf(response, "HTTP/%*s %d", &parsedStatus) == 1) *statusCode = parsedStatus;
+            char* line = strstr(response, "\r\n");
+            if (line) {
+                line += 2;
+                while (line < headerEnd) {
+                    char* lineEnd = strstr(line, "\r\n");
+                    if (!lineEnd || lineEnd > headerEnd) lineEnd = headerEnd;
+                    if ((size_t)(lineEnd - line) >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
+                        contentLength = strtoll(line + 15, nullptr, 10);
+                    } else if ((size_t)(lineEnd - line) >= 18 && strncasecmp(line, "Transfer-Encoding:", 18) == 0 &&
+                               rpiHeaderValueContainsIgnoreCase(line + 18, lineEnd, "chunked")) {
+                        chunked = true;
+                    }
+                    line = lineEnd + 2;
+                }
+            }
+        }
+        if (contentLength > (long long)(capacity - headerBytes)) {
+            *savedErr = EMSGSIZE;
+            return false;
+        }
+        if (contentLength >= 0 && used >= headerBytes + (size_t)contentLength) return true;
+        if (chunked && (strncmp(response + headerBytes, "0\r\n\r\n", 5) == 0 ||
+                        strstr(response + headerBytes, "\r\n0\r\n\r\n"))) return true;
+        if (contentLength == 0) return true;
+    }
+    *savedErr = EMSGSIZE;
+    return false;
+}
+
 static void sendHttpResponse(int fd, const char* status, const char* contentType, const char* body, size_t bodyLen) {
     char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
@@ -3080,41 +3171,46 @@ static void handleWebClient(int cfd) {
                     const char* err = "{\"ok\":false,\"stage\":\"connect\",\"error\":\"Remote Package Installer is not listening on 127.0.0.1:12800. Start RPI on the PS4 first.\"}";
                     sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
                 } else {
-                    // Bound both directions: never leave the phone waiting forever for RPI.
-                    struct timeval ioTimeout; ioTimeout.tv_sec = 6; ioTimeout.tv_usec = 0;
+                    // RPI may spend time preparing the package task before returning its HTTP response.
+                    struct timeval ioTimeout; ioTimeout.tv_sec = 45; ioTimeout.tv_usec = 0;
                     setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout, sizeof(ioTimeout));
-                    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, sizeof(ioTimeout));
+                    struct timeval sendTimeout; sendTimeout.tv_sec = 10; sendTimeout.tv_usec = 0;
+                    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
                     char body[2300], reqPkt[2800];
                     int bl = snprintf(body, sizeof(body), "{\"type\":\"direct\",\"packages\":[\"%s\"]}", url);
                     int rl = snprintf(reqPkt, sizeof(reqPkt),
                         "POST /api/install HTTP/1.1\r\nHost: 127.0.0.1:12800\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bl, body);
                     bool packetOk = (bl > 0 && (size_t)bl < sizeof(body) && rl > 0 && (size_t)rl < sizeof(reqPkt));
-                    if (packetOk) sendAll(sfd, reqPkt, (size_t)rl);
-                    char rpiResp[2048]; memset(rpiResp, 0, sizeof(rpiResp));
-                    ssize_t rn = packetOk ? recv(sfd, rpiResp, sizeof(rpiResp) - 1, 0) : -1;
-                    int savedErr = errno;
+                    size_t bytesSent = 0;
+                    bool requestSent = packetOk && rpiSendAll(sfd, reqPkt, (size_t)rl, &bytesSent);
+                    int sendErr = requestSent ? 0 : errno;
+                    char rpiResp[8192]; memset(rpiResp, 0, sizeof(rpiResp));
+                    int statusCode = 0, savedErr = 0;
+                    bool responseComplete = requestSent && rpiReadHttpResponse(sfd, rpiResp, sizeof(rpiResp), &statusCode, &savedErr);
                     close(sfd);
                     if (!packetOk) {
                         const char* err = "{\"ok\":false,\"stage\":\"request\",\"error\":\"Could not prepare Remote Package Installer request\"}";
                         sendHttpResponse(cfd, "500 Internal Server Error", "application/json", err, strlen(err));
-                    } else if (rn <= 0) {
+                    } else if (!requestSent && bytesSent == 0) {
+                        char err[256];
+                        snprintf(err, sizeof(err), "{\"ok\":false,\"stage\":\"send\",\"sent\":false,\"error\":\"Could not send request to RPI (socket error %d).\"}", sendErr);
+                        sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
+                    } else if (!responseComplete) {
                         char err[512];
-                        snprintf(err, sizeof(err), "{\"ok\":false,\"stage\":\"response\",\"sent\":true,\"error\":\"Request was sent, but RPI did not return a response (socket error %d). Check RPI status and its install queue.\"}", savedErr);
+                        if (savedErr == EAGAIN || savedErr == EWOULDBLOCK) {
+                            snprintf(err, sizeof(err), "{\"ok\":false,\"stage\":\"response\",\"sent\":true,\"outcome\":\"unknown\",\"error\":\"RPI did not finish its response within 45 seconds (socket error %d). The request may already be queued. Check the RPI install queue before retrying.\"}", savedErr);
+                        } else {
+                            snprintf(err, sizeof(err), "{\"ok\":false,\"stage\":\"response\",\"sent\":true,\"outcome\":\"unknown\",\"error\":\"RPI closed the connection or returned an incomplete HTTP response (socket error %d). Check the RPI install queue before retrying.\"}", savedErr);
+                        }
                         sendHttpResponse(cfd, "504 Gateway Timeout", "application/json", err, strlen(err));
                     } else {
-                        rpiResp[rn] = '\0';
-                        const char* sep = strstr(rpiResp, "\r\n\r\n");
-                        const char* bodyOut = sep ? sep + 4 : "{}";
-                        int statusCode = 0;
-                        const char* firstSpace = strchr(rpiResp, ' ');
-                        if (firstSpace) statusCode = atoi(firstSpace + 1);
                         if (statusCode >= 200 && statusCode < 300) {
-                            char out[2304];
-                            snprintf(out, sizeof(out), "{\"ok\":true,\"stage\":\"accepted\",\"message\":\"RPI accepted the request. Check the RPI queue on PS4.\",\"rpi\":%s}", bodyOut);
+                            const char* out = "{\"ok\":true,\"stage\":\"accepted\",\"message\":\"RPI returned a successful HTTP response. Check the RPI queue on PS4.\"}";
                             sendHttpResponse(cfd, "200 OK", "application/json", out, strlen(out));
                             setWebLastEvent("RPI DIRECT URL ACCEPTED");
                         } else {
-                            const char* err = "{\"ok\":false,\"stage\":\"rejected\",\"error\":\"Remote Package Installer rejected the request. Verify the RPI API/version.\"}";
+                            char err[256];
+                            snprintf(err, sizeof(err), "{\"ok\":false,\"stage\":\"rejected\",\"status\":%d,\"error\":\"Remote Package Installer returned HTTP %d. Verify the RPI API/version.\"}", statusCode, statusCode);
                             sendHttpResponse(cfd, "502 Bad Gateway", "application/json", err, strlen(err));
                         }
                     }
@@ -3735,7 +3831,7 @@ static void handleWebClient(int cfd) {
             "document.getElementById('t_dl_pct').textContent=d.dl_total>0?pct.toFixed(0)+'%':'...';}"
             "}catch(e){}}"
             "async function setFan(t){const d=await (await fetch('/api/fan?temp='+t)).json();toast(d.ok?'Fan threshold set to '+d.fan+' C':'Fan error: '+d.ret,!d.ok);stat();}"
-            "async function dpi(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}if(!/^https?:\\/\\//i.test(u)){toast('URL must start with http:// or https://',true);return;}const b=document.querySelector('button[onclick=\"dpi()\"]');if(b){b.disabled=true;b.textContent='CONNECTING TO RPI...';}const stage=document.getElementById('t_dl_stage');const bar=document.getElementById('b_dl');if(stage)stage.textContent='Connecting to PS4 Remote Package Installer...';if(bar)bar.style.width='12%';toast('Connecting to RPI on PS4 port 12800...');const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),15000);try{const r=await fetch('/api/dpi?url='+encodeURIComponent(u),{signal:ctl.signal,cache:'no-store'});const raw=await r.text();let d={};try{d=JSON.parse(raw)}catch(_){d={ok:false,error:'Invalid response from PS4 web server'};}if(d.ok){if(bar)bar.style.width='100%';if(stage)stage.textContent='RPI accepted request · Check PS4 RPI queue';toast(d.message||'RPI accepted the request. Check its queue on PS4.',false);}else{if(stage)stage.textContent='Failed at '+(d.stage||'request');toast((d.error||('RPI request failed (HTTP '+r.status+')'))+(d.sent?' — request was sent; verify RPI queue before retrying.':''),true);}}catch(e){if(stage)stage.textContent=e.name==='AbortError'?'Timed out waiting for RPI':'Connection failed';toast(e.name==='AbortError'?'Timed out after 15 seconds. Check whether RPI is running on PS4.':'DPI connection error: '+e.message,true);}finally{clearTimeout(timer);if(b){b.disabled=false;b.textContent='INSTALL DIRECTLY ON PS4 (RPI)';}}}"
+            "async function dpi(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}if(!/^https?:\\/\\//i.test(u)){toast('URL must start with http:// or https://',true);return;}const b=document.querySelector('button[onclick=\"dpi()\"]');if(b){b.disabled=true;b.textContent='CONNECTING TO RPI...';}const stage=document.getElementById('t_dl_stage');const bar=document.getElementById('b_dl');if(stage)stage.textContent='Connecting to PS4 Remote Package Installer...';if(bar)bar.style.width='12%';toast('Connecting to RPI on PS4 port 12800...');const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),65000);try{const r=await fetch('/api/dpi?url='+encodeURIComponent(u),{signal:ctl.signal,cache:'no-store'});const raw=await r.text();let d={};try{d=JSON.parse(raw)}catch(_){d={ok:false,error:'Invalid response from PS4 web server'};}if(d.ok){if(bar)bar.style.width='100%';if(stage)stage.textContent='RPI accepted request · Check PS4 RPI queue';toast(d.message||'RPI accepted the request. Check its queue on PS4.',false);}else{if(stage)stage.textContent=d.outcome==='unknown'?'RPI result unknown · Check its queue before retrying':'Failed at '+(d.stage||'request');toast((d.error||('RPI request failed (HTTP '+r.status+')'))+(d.sent?' — request may have been accepted; check the RPI queue before retrying.':''),true);}}catch(e){if(stage)stage.textContent=e.name==='AbortError'?'RPI response timed out · Check queue before retrying':'Connection failed';toast(e.name==='AbortError'?'Timed out waiting for the web server. Check the RPI install queue on PS4 before retrying.':'RPI connection error: '+e.message,true);}finally{clearTimeout(timer);if(b){b.disabled=false;b.textContent='INSTALL DIRECTLY ON PS4 (RPI)';}}}"
             "async function dl(){const u=document.getElementById('u').value.trim();if(!u){toast('Paste a direct .pkg URL first',true);return;}"
             "document.getElementById('b_dl').style.width='10%';document.getElementById('t_dl_stage').textContent='Connecting...';toast('Downloading directly to PS4...');"
             "try{const d=await (await fetch('/api/download?url='+encodeURIComponent(u))).json();"

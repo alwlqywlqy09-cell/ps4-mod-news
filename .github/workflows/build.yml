@@ -1,4 +1,4 @@
-name: Build PS4 Homebrew PKG
+name: Build PS4 PKG and GoldHEN PRX
 
 on:
   push:
@@ -90,4 +90,23 @@ jobs:
         with:
           name: ps4-homebrew-pkg
           path: "*.pkg"
+          if-no-files-found: error
+
+      - name: Build GoldHEN Plugin SDK
+        run: |
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git "$RUNNER_TEMP/GoldHEN_Plugins_SDK"
+          echo "GOLDHEN_SDK=$RUNNER_TEMP/GoldHEN_Plugins_SDK" >> "$GITHUB_ENV"
+          make -C "$RUNNER_TEMP/GoldHEN_Plugins_SDK"
+
+      - name: Build and verify GoldHEN PRX
+        run: |
+          make prx
+          test -s build/prx/nexora_probe.prx
+          file build/prx/nexora_probe.prx
+
+      - name: Upload GoldHEN PRX Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexora-goldhen-prx
+          path: build/prx/nexora_probe.prx
           if-no-files-found: error
